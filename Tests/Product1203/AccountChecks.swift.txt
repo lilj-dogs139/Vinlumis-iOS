@@ -1,0 +1,111 @@
+import Foundation
+
+// tools/test_product1203 inserts the production account transition methods.
+// Use the real 1203 client and a temporary roster with controllable corruption.
+struct DeviceRoster: Codable {
+    var devices = [String]()
+    static func validated(_ data: Data) throws -> Self { try JSONDecoder().decode(Self.self, from: data) }
+}
+struct DeviceAccountStorage {
+    let directory: URL
+    let account: String?
+    var rosterURL: URL { directory.appendingPathComponent(account ?? "guest") }
+    func importLegacyIfNeeded() throws {}
+}
+enum LocalTemperatureCache { static func clear() {} }
+final class LegacyModel {
+    let name: String
+    var suspended = false
+    init(_ name: String) { self.name = name }
+    func suspendForAccountChange() { suspended = true }
+}
+struct Resettable {
+    func reset() {}
+    func switchAccount(_ account: String?) {}
+    func changeAccount() {}
+}
+final class FleetProbe {
+    let directory: URL
+    let product1203: Product1203Client
+    let defaults: UserDefaults
+    var account: String?
+    var storageValid = true, switchingAccount = false
+    var message = "", models: [LegacyModel] = [], roster = DeviceRoster()
+    var last1203ActivityRow: String?
+    let personalNames = Resettable(), statisticsDevices = Resettable(), registrations = Resettable(), fleetActivity = Resettable()
+    var activities: [[String]] = []
+    init(_ directory: URL, _ client: Product1203Client, defaults: UserDefaults) {
+        self.directory = directory; product1203 = client; self.defaults = defaults
+    }
+    func makeModel(_ name: String) -> LegacyModel { LegacyModel(name) }
+    func updateFleetActivity(startIfNeeded: Bool, source: String) {
+        precondition(!switchingAccount)
+        activities.append(models.map(\.name) + [product1203.activityMeasurement?.name].compactMap { $0 })
+    }
+    // FLEET_SWITCH_ACCOUNT
+}
+struct RequestFailure: Error { let status: Int }
+final class IdentityProbe {
+    var userID: String?
+    var authenticated = false, sessionGeneration = 1
+    var lastRegistration: Data?
+    var leaseOwner: String?, lastLeaseToken: String?
+    var leaseSamples: [String: Date] = [:], lastLeaseSamples: [String: Date] = [:]
+    var retryLease: Task<Void, Never>?
+    var onAccountChanged: ((String?) -> Void)?
+    var identity: Result<String, Error> = .success("A")
+    var reads = 0
+    func fetchAccountID() async throws -> String { reads += 1; return try identity.get() }
+    // HERMES_ACCEPT_ACCOUNT
+    // HERMES_VERIFY_ACCOUNT
+}
+
+@main struct AccountChecks {
+    @MainActor static func main() async throws {
+        let identity = IdentityProbe()
+        var switches: [String?] = []
+        identity.onAccountChanged = { switches.append($0) }
+        identity.acceptAccount("A")
+        await identity.verifyAccount(after: 403, generation: 1)
+        precondition(identity.userID == "A" && switches == ["A"] && identity.reads == 1)
+        identity.identity = .failure(URLError(.timedOut))
+        await identity.verifyAccount(after: 403, generation: 1)
+        precondition(identity.userID == "A" && switches == ["A"])
+        identity.identity = .failure(RequestFailure(status: 401))
+        identity.leaseOwner = "A"; identity.lastLeaseToken = "old-test-token"
+        identity.leaseSamples = ["local-A": Date()]; identity.lastLeaseSamples = identity.leaseSamples
+        await identity.verifyAccount(after: 403, generation: 1)
+        precondition(identity.userID == nil && switches == ["A", nil])
+        precondition(identity.leaseOwner == nil && identity.lastLeaseToken == nil &&
+            identity.leaseSamples.isEmpty && identity.lastLeaseSamples.isEmpty)
+        identity.acceptAccount("B")
+        await identity.verifyAccount(after: 401, generation: 0)
+        precondition(identity.userID == "B")
+
+        let suite = "test.activity-account." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let id = UUID()
+        defaults.set(id.uuidString, forKey: "vinlumis.1203.measuring.local")
+        defaults.set([id.uuidString: "private-guest-alias"], forKey: "vinlumis.1203.aliases.local")
+        let client = Product1203Client(defaults: defaults)
+        let fleet = FleetProbe(directory, client, defaults: defaults)
+        fleet.switchAccount("A", verified: true)
+        precondition(fleet.activities == [["1203"]] && client.measuringID == nil)
+        precondition(client.activityMeasurement?.sample == nil && client.activityMeasurement?.id == id)
+        let legacy = LegacyModel("private-A-device")
+        fleet.models = [legacy]
+        let next = DeviceAccountStorage(directory: directory, account: "B")
+        try Data("invalid".utf8).write(to: next.rosterURL)
+        fleet.switchAccount("B", verified: true)
+        precondition(legacy.suspended && fleet.account == "B" && !fleet.storageValid && fleet.models.isEmpty)
+        precondition(fleet.activities == [["1203"], []] && client.activityMeasurement == nil)
+        precondition(try! Data(contentsOf: next.rosterURL) == Data("invalid".utf8))
+        try JSONEncoder().encode(DeviceRoster(devices: ["B-device"])).write(to: next.rosterURL)
+        fleet.switchAccount("B")
+        precondition(fleet.storageValid && fleet.activities.last == ["B-device"])
+        print("Account 403 revalidation, atomic background handoff, corrupted roster isolation and retry passed.")
+    }
+}

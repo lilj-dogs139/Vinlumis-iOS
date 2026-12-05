@@ -1,0 +1,36 @@
+
+let deviceInput = Data("""
+{"viewerID":"bob","device":{"id":"30000000-0000-0000-0000-000000000048","revision":1,
+"ownerName":"Alice","deviceName":"驭酒仪 01","available":true,"selected":true,"isOwner":false,
+"stateLabel":"控温中","temperature":13.2,"confirmedAt":900,"observationStarted":null,
+"permissions":{"readOnly":true,"allowDownload":false,"allowControl":false},"ownershipNotice":"不可下载"},
+"generatedAt":1000000,"leaseSeconds":20,"lastSampleAt":999,"periods":[
+{"id":"period-1","start":100,"end":200,"label":"日常观察"},
+{"id":"period-2","start":200,"end":null,"label":"醒酒观察","title":"第二瓶"}],
+"points":[{"time_ms":150000,"state":"air","gas_response_log10":0.5},
+{"time_ms":250000,"state":"cooling","gas_response_log10":null},
+{"time_ms":350000,"state":"decant","gas_response_log10":0.6}]}
+""".utf8)
+let sharedDeviceID = "30000000-0000-0000-0000-000000000048"
+let sharedDevice = try SharedDeviceDetail.decode(deviceInput, viewerID: "bob", shareID: sharedDeviceID, receivedAt: date)
+check(sharedDevice.device.stateLabel == "控温中" && sharedDevice.device.observationStarted == nil, "whole device sharing needs no decant confirmation")
+let devicePoints = try JSONSerialization.jsonObject(with: sharedDevice.trend.points) as! [[String:Any]]
+check(devicePoints.count == 3 && devicePoints[1]["gas_response_log10"] is NSNull, "all device states and partial points remain visible")
+check(sharedDevice.periods.count == 2 && sharedDevice.periods[1].end == nil, "multiple past and ongoing observations survive decoding")
+check(sharedDevice.isVisible(viewerID: "bob", at: date.addingTimeInterval(19)) && !sharedDevice.isVisible(viewerID: "bob", at: date.addingTimeInterval(20)), "device sharing expires at the permission lease boundary")
+check(!sharedDevice.isVisible(viewerID: "alice", at: date), "shared device view cannot survive account switch")
+check((try? SharedDeviceDetail.decode(deviceInput, viewerID: "alice", shareID: sharedDeviceID)) == nil, "late shared device response rejected for another viewer")
+check((try? SharedDeviceDetail.decode(deviceInput, viewerID: "bob", shareID: shareID)) == nil, "device grant cannot replace another device")
+let illegalDevice = Data(String(decoding: deviceInput, as: UTF8.self).replacingOccurrences(of: "\"allowControl\":false", with: "\"allowControl\":true").utf8)
+check((try? SharedDeviceDetail.decode(illegalDevice, viewerID: "bob", shareID: sharedDeviceID)) == nil, "viewer never accepts device control permission")
+let hiddenDevice = sharedDevice.device.hidden()
+check(hiddenDevice.selected && hiddenDevice.id == sharedDeviceID && hiddenDevice.ownerName.isEmpty && hiddenDevice.temperature == nil && hiddenDevice.observationStarted == nil, "offline placeholder keeps selection without cached private content")
+var deviceObject = try JSONSerialization.jsonObject(with: deviceInput) as! [String:Any]
+var deviceList: [String:Any] = ["viewerID":"bob", "devices":[deviceObject["device"]!], "leaseSeconds":20]
+let deviceCatalog = try SharedDeviceCatalog.decode(JSONSerialization.data(withJSONObject: deviceList), viewerID: "bob", receivedAt: date)
+check(deviceCatalog.devices.count == 1 && deviceCatalog.devices[0].selected, "account selection drives My Devices")
+deviceList["devices"] = [deviceObject["device"]!, deviceObject["device"]!]
+check((try? SharedDeviceCatalog.decode(JSONSerialization.data(withJSONObject: deviceList), viewerID: "bob")) == nil, "duplicate device grants cannot create duplicate list rows")
+deviceList["devices"] = [deviceObject["device"]!]; deviceList["leaseSeconds"] = 21
+check((try? SharedDeviceCatalog.decode(JSONSerialization.data(withJSONObject: deviceList), viewerID: "bob")) == nil, "catalog also bounds permission lease")
+print("Vinlumis device sharing total: \(checks) checks PASS")

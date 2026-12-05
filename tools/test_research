@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+task_tmp=$(mktemp -d /private/tmp/vinlumis-research-test.XXXXXX)
+trap 'rm -rf "$task_tmp"' EXIT
+firmware_root="$app_root/../firmware/NordicBLE"
+cc -std=c11 -I "$firmware_root/apps/bme_logger/src" "$firmware_root/apps/bme_logger/src/vinlumis_record.c" "$firmware_root/apps/bme_logger/src/vinlumis_batch.c" "$firmware_root/tools/tests/vinlumis_batch_test.c" -o "$task_tmp/fixture"
+"$task_tmp/fixture" "$task_tmp/records.bin"
+python3 - "$task_tmp" <<'PY'
+import pathlib, struct, hashlib, hmac, zlib, sys
+root=pathlib.Path(sys.argv[1]); body=(root/'records.bin').read_bytes()
+head=bytearray(128); head[:5]=b'VLA1\x01'; struct.pack_into('<QI',head,8,1,len(body))
+device='i53_ac276ed2f714'; head[20]=len(device); head[24:24+len(device)]=device.encode()
+digest=hashlib.sha256(body).digest(); head[56:88]=digest
+canonical=f'VLA1\n{device}\n0000000000000001\n{len(body)}\n{digest.hex()}'.encode()
+head[88:120]=hmac.new(bytes.fromhex('11'*32),canonical,hashlib.sha256).digest()
+struct.pack_into('<I',head,120,zlib.crc32(head[:120])); (root/'archive.vla').write_bytes(head+body)
+PY
+swiftc -module-cache-path "$app_root/build/ModuleCache" "$app_root/Sources/Core/ResearchArchive.swift" "$app_root/Sources/Core/ResearchRetry.swift" "$app_root/Sources/Core/ResearchPollCoordinator.swift" "$app_root/Tests/Research/main.swift" -o "$task_tmp/tests"
+"$task_tmp/tests" "$task_tmp/archive.vla"

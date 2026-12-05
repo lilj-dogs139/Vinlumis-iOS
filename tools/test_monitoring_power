@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$app_root/build/tests"
+swiftc -module-cache-path "$app_root/build/ModuleCache" \
+  "$app_root/Sources/Core/MonitoringPowerPolicy.swift" \
+  "$app_root/Tests/MonitoringPower/main.swift" \
+  -o "$app_root/build/tests/monitoring-power-tests"
+exec "$app_root/build/tests/monitoring-power-tests"

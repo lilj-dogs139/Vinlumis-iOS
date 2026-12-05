@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$app_root"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+swiftc -module-cache-path "$work/cache" Sources/Core/Product1203Protocol.swift Tests/Product1203/ProtocolChecks.swift -o "$work/protocol"
+"$work/protocol"
+swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Core/Product1203Protocol.swift \
+  Sources/App/Product1203Client.swift Tests/Product1203/Transport.swift Tests/Product1203/ClientChecks.swift -o "$work/client"
+"$work/client"
+swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Core/Product1203Protocol.swift \
+  Sources/App/Product1203Client.swift Tests/Product1203/Transport.swift Tests/Product1203/BackgroundChecks.swift -o "$work/background"
+"$work/background"
+swiftc -module-cache-path "$work/cache" Sources/Shared/TemperatureActivityRecoveryPolicy.swift \
+  Tests/Product1203/RecoveryChecks.swift -o "$work/recovery"
+"$work/recovery"
+python3 - "$work/RecoveryFlow.swift" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path("Sources/App/FleetActivityCoordinator.swift").read_text()
+probe = Path("Tests/Product1203/RecoveryFlow.swift.txt").read_text()
+for tag, start, end in [
+    ("REQUEST", "    struct RecoveryRequest", "    private var startTokens"),
+    ("HOT_PATH", "    func receivedBluetoothSample", "    private var pushObservers"),
+]:
+    probe = probe.replace("// " + tag, source[source.index(start):source.index(end)])
+Path(sys.argv[1]).write_text(probe)
+PY
+swiftc -module-cache-path "$work/cache" Sources/Shared/TemperatureActivityRecoveryPolicy.swift "$work/RecoveryFlow.swift" -o "$work/flow"
+"$work/flow"
+python3 - "$work/AccountChecks.swift" <<'PY'
+from pathlib import Path
+import sys
+
+def method(file, signature):
+    source = Path("Sources/App", file).read_text()
+    start = source.index(signature)
+    return source[start:source.index("\n    }\n", start) + 6]
+
+probe = Path("Tests/Product1203/AccountChecks.swift.txt").read_text()
+for tag, file, signature in (
+    ("FLEET_SWITCH_ACCOUNT", "FleetModel.swift", "    func switchAccount(_ newAccount:"),
+    ("HERMES_ACCEPT_ACCOUNT", "HermesClient.swift", "    @MainActor private func acceptAccount("),
+    ("HERMES_VERIFY_ACCOUNT", "HermesClient.swift", "    @MainActor private func verifyAccount("),
+):
+    implementation = method(file, signature).replace("private func", "func").replace("UserDefaults.standard", "defaults")
+    probe = probe.replace("    // " + tag, implementation)
+Path(sys.argv[1]).write_text(probe)
+PY
+swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Core/Product1203Protocol.swift \
+  Sources/App/Product1203Client.swift Tests/Product1203/Transport.swift "$work/AccountChecks.swift" -o "$work/account"
+"$work/account"
+swiftc -module-cache-path "$work/cache" Sources/App/Product1203MeasurementLog.swift \
+  Tests/Product1203/MeasurementChecks.swift -o "$work/measurement"
+"$work/measurement"

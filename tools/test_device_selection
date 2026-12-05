@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$app_root/build/tests"
+swiftc -module-cache-path "$app_root/build/ModuleCache" \
+  "$app_root/Sources/Core/DeviceDisplaySelection.swift" \
+  "$app_root/Sources/Core/DeviceShortName.swift" \
+  "$app_root/Sources/Core/WebTrendSnapshot.swift" \
+  "$app_root/Sources/Shared/SensorActivity.swift" \
+  "$app_root/Tests/DeviceSelection/main.swift" -o "$app_root/build/tests/device-selection-tests"
+exec "$app_root/build/tests/device-selection-tests"

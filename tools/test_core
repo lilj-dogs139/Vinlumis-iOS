@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$app_root/build/tests"
+firmware_root="$app_root/../firmware/NordicBLE"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I "$firmware_root/apps/bme_logger/src" "$firmware_root/apps/bme_logger/src/vinlumis_stream.c" "$firmware_root/tools/tests/vinlumis_stream_test.c" -o "$app_root/build/tests/firmware-stream-tests"
+"$app_root/build/tests/firmware-stream-tests" "$app_root/build/tests/temperature-v1.bin"
+swiftc -module-cache-path "$app_root/build/ModuleCache" "$app_root/Sources/Shared/GasTrend.swift" "$app_root/Tests/GasTrendSummary/main.swift" -o "$app_root/build/tests/gas-trend-tests"
+"$app_root/build/tests/gas-trend-tests"
+swiftc -module-cache-path "$app_root/build/ModuleCache" "$app_root"/Sources/Core/*.swift "$app_root/Sources/App/DeviceAccountStorage.swift" "$app_root/Sources/App/PendingDeviceRemovals.swift" "$app_root/Sources/Shared/GasTrend.swift" "$app_root/Sources/Shared/SensorActivity.swift" "$app_root/Sources/Shared/DecantActivityDevice.swift" "$app_root/Sources/Shared/FleetActivityDevice.swift" "$app_root/Sources/Shared/LocalTemperatureCache.swift" "$app_root/Sources/Reminder/WatchReminder.swift" "$app_root/Tests/main.swift" -o "$app_root/build/tests/core-tests"
+exec "$app_root/build/tests/core-tests" "$app_root/build/tests/temperature-v1.bin" "$app_root/../server/tests/fixtures/sensor_activity.json"

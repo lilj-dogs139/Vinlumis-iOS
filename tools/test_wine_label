@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$app_root/build/tests"
+swiftc -module-cache-path "$app_root/build/ModuleCache" "$app_root/Sources/Core/WineIdentity.swift" "$app_root/Sources/Core/WineLabelDraft.swift" "$app_root/Tests/WineLabel/main.swift" -o "$app_root/build/tests/wine-label-tests"
+exec "$app_root/build/tests/wine-label-tests"

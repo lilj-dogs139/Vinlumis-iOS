@@ -1,0 +1,129 @@
+import Foundation
+
+struct UIApplication {
+    enum State { case active, background }
+    static var shared = Self()
+    var applicationState: State = .background
+}
+struct WineActivity { var sessionID: String }
+struct Activity<A> {
+    static var pushToStartToken: Data? { Sources.current }
+    static var activities: [Activity<WineActivity>] { Sources.activities }
+    var attributes: A
+}
+enum Sources {
+    static var current: Data?
+    static var activities: [Activity<WineActivity>] = []
+}
+struct ActivityAuthorizationInfo { var areActivitiesEnabled = true }
+enum HermesClient {
+    struct RecoveryReply { var accepted, claimed: Bool; var retryAfter: TimeInterval? }
+}
+struct Log {
+    func record(_ name: String, _ fields: [String: Any], throttleKey: String? = nil, interval: Double = 0) {
+        if name == "temperature_start_token_observed" {
+            precondition(Set(fields.keys) == ["source","currentBytes","streamBytes","selectedBytes","bothPresent","equal","rotated"])
+        }
+    }
+}
+@MainActor final class Coordinator {
+    // REQUEST
+    struct Anchor {
+        var id = "activity", lease = "private-receipt", deadline = Date().addingTimeInterval(-600)
+        var lifetimeEnd: Date?
+        var localExpiry = false, claimed = false
+    }
+    static func predecessorProof(for _: String) -> String? { "synthetic-proof" }
+    func isLive(_ a: Activity<WineActivity>) -> Bool { true }
+    var anchor: Anchor? = Anchor()
+    var activityID = "current"
+    var tokens = TemperatureActivityRecoveryPolicy.StartTokens()
+    var lastAttemptToken: Data?
+    var recent: TemperatureActivityRecoveryPolicy.Sample?
+    var recoveryEpoch = 0, pendingRecoveryEvent = false, requestingRecovery = false
+    var attemptedAt = Date.distantPast, retryAfter = Date.distantPast
+    let log = Log()
+    func publish(_ token: Data) {
+        refreshStartToken(source: "stream", event: token)
+        resumeRecovery()
+    }
+    // HOT_PATH
+}
+@main struct Checks {
+    @MainActor static func until(_ done: () -> Bool) async {
+        for _ in 0..<5_000 {
+            if done() { return }
+            await Task.yield()
+        }
+        preconditionFailure("Timed out waiting for the real recovery path")
+    }
+    @MainActor static func main() async {
+        let model = Coordinator()
+        let a = Data([1]), b = Data([2]), c = Data([3]), d = Data([4]), e = Data([5]), f = Data([6])
+        let firstStream = Coordinator()
+        var firstWire: [String] = []
+        firstStream.requestRecovery = { request in
+            guard request.stillCurrent() else { return nil }
+            firstWire.append(request.token)
+            let accepted = request.token == "02"
+            return .init(accepted: accepted, claimed: accepted, retryAfter: 60)
+        }
+        Sources.current = a
+        firstStream.receivedBluetoothSample(at: Date().addingTimeInterval(-1))
+        await until { firstWire == ["01"] && !firstStream.requestingRecovery }
+        // A was rejected. The first stream value is B; the property still
+        // reads A during prepare and immediately before the next HTTP request.
+        firstStream.publish(b)
+        await until { firstWire == ["01", "02"] && !firstStream.requestingRecovery }
+        Sources.current = b
+        firstStream.publish(a) // A later, already superseded event cannot restore A.
+        precondition(!firstStream.requestingRecovery && firstStream.tokens.selected == b)
+
+        var requests: [String] = [], sent: [String] = []
+        var gate: CheckedContinuation<Void,Never>?
+        model.requestRecovery = { body in
+            requests.append(body.token)
+            if requests.count == 1 || body.token == "06" { await withCheckedContinuation { gate = $0 } }
+            guard body.stillCurrent() else { return nil }
+            sent.append(body.token)
+            if body.token == "04" { await withCheckedContinuation { gate = $0 } }
+            return .init(accepted: true, claimed: true, retryAfter: 60)
+        }
+        Sources.current = a
+        model.publish(a)
+        model.receivedBluetoothSample(at: Date().addingTimeInterval(-1))
+        await until { gate != nil }
+        Sources.current = b
+        model.publish(b)
+        gate?.resume(); gate = nil
+        await until { sent == ["02"] && !model.requestingRecovery }
+        precondition(requests == ["01","02"])
+        model.receivedBluetoothSample(at: Date())
+        precondition(!model.requestingRecovery)
+        Sources.current = c
+        model.publish(c)  // Reuse the verified sample; the old token's 60-second wait must not swallow this event.
+        await until { sent == ["02","03"] && !model.requestingRecovery }
+        Sources.current = d
+        model.publish(d)
+        await until { gate != nil }
+        Sources.current = e
+        model.publish(e)
+        gate?.resume(); gate = nil
+        await until { sent == ["02","03","04","05"] && !model.requestingRecovery }
+        Sources.current = f
+        model.publish(f)
+        await until { gate != nil }
+        model.recoveryEpoch += 1; model.recent = nil; model.anchor = nil
+        gate?.resume(); gate = nil
+        await until { !model.requestingRecovery }
+        precondition(sent == ["02","03","04","05"])
+        model.activityID = "other"; model.anchor = .init()
+        model.publish(a)
+        model.receivedBluetoothSample(at: Date().addingTimeInterval(-31))
+        precondition(!model.requestingRecovery)
+        Sources.activities = [.init(attributes: .init(sessionID: "other"))]
+        model.receivedBluetoothSample(at: Date())
+        precondition(!model.requestingRecovery && sent == ["02","03","04","05"])
+        print("Recovery dispatch: token change before HTTP, fresh-sample replay, token-specific cooldown, stop, owner, expiry and duplicate checks passed.")
+    }
+}

@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+sdk=${1:-iphonesimulator}
+signing=${2:-unsigned}
+app_derived=${VINLUMIS_BUILD_DIR:-"$app_root/build"}
+case "$sdk" in
+  iphonesimulator) destination='generic/platform=iOS Simulator' ;;
+  iphoneos) destination='generic/platform=iOS' ;;
+  *) echo 'Usage: build_app [iphonesimulator|iphoneos]' >&2; exit 2 ;;
+esac
+python3 "$app_root/tools/generate_project.py"
+set -- xcodebuild -project "$app_root/Vinlumis.xcodeproj" -scheme Vinlumis -configuration Debug -sdk "$sdk" -destination "$destination" -derivedDataPath "$app_derived"
+case "$signing" in
+  unsigned) set -- "$@" CODE_SIGNING_ALLOWED=NO ;;
+  signed)
+    test "$sdk" = iphoneos || { echo 'Signing requires iphoneos' >&2; exit 2; }
+    : "${VINLUMIS_DEVELOPMENT_TEAM:?Set the existing Apple development team ID}"
+    set -- "$@" CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM="$VINLUMIS_DEVELOPMENT_TEAM"
+    ;;
+  *) echo 'Usage: build_app [iphonesimulator|iphoneos] [unsigned|signed]' >&2; exit 2 ;;
+esac
+exec "$@" build
