@@ -29,62 +29,84 @@ private struct BluetoothSourceGlyph: Shape {
     }
 }
 
-/// Shared device content: temperature keeps its own space in every purpose.
+private struct TemperatureInk: ViewModifier {
+    let lamp: ProbeLamp?
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let active = lamp.flatMap { $0.code == 203 ? nil : $0 }
+        let isGold = active.map { (85...115).contains($0.code) || $0.code == 207 || $0.code == 209 } ?? false
+        let ink = active.map { lamp -> Color in
+            if isGold {
+                return Color(red: 1, green: 212 / 255, blue: 69 / 255)
+            }
+            let value = lamp.rgb
+            if value.blue == 1 && value.red == 0 {
+                return scheme == .light ? Color.blue : Color(red: 0.30, green: 0.65, blue: 1)
+            }
+            return Color(red: value.red, green: value.green, blue: value.blue)
+        }
+        content.foregroundStyle(ink ?? .primary)
+            .background {
+                if scheme == .light, active?.code == 208 {
+                    RoundedRectangle(cornerRadius: 4).fill(Color(white: 0.18))
+                }
+            }
+            .accessibilityValue(Text(lamp?.label ?? ""))
+    }
+}
+
+extension View {
+    func temperatureInk(_ lamp: ProbeLamp?) -> some View { modifier(TemperatureInk(lamp: lamp)) }
+}
+
+struct TargetTemperatureMark: View {
+    let value: String
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.right.to.line").imageScale(.small)
+            Text(verbatim: value).monospacedDigit()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("目标温度")
+        .accessibilityValue(Text(verbatim: value))
+    }
+}
+
 struct SensorStatusView: View {
     let row: FleetActivityDevice
     var now = Date()
     var compact = false
     var dense = false
     var displayCode: String? = nil
-
-    private var observing: Bool { row.activity?.hasConfirmedObservation(at: now) == true }
+    var inlineTarget = false
     private var temperature: Double? { row.currentTemperature(at: now) }
-    @ViewBuilder private var progress: some View {
-        if let end = row.decantEnd {
-            if end > now {
-                HStack(spacing: 3) {
-                    Text("距试饮")
-                    Text(timerInterval: now...end, countsDown: true).monospacedDigit()
-                }
-            } else { Text("试饮提醒已到点") }
-        } else if observing, let start = row.activity?.decantAt {
-            HStack(spacing: 3) {
-                Text("已观察")
-                Text(start, style: .timer).monospacedDigit()
-            }
+    @ViewBuilder private var targetMark: some View {
+        if temperature != nil, let target = row.displayedTarget(at: now) {
+            TargetTemperatureMark(value: target.formatted(.number.precision(.fractionLength(0...3))) + "°C")
+                .font(.system(size: compact || dense ? 10 : 12)).foregroundStyle(.secondary)
+                .fixedSize()
         }
     }
     @ViewBuilder private var temperatureReading: some View {
         if let temperature {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 3) {
-                    Text("\(temperature, specifier: "%.1f")°C").monospacedDigit().layoutPriority(1)
-                    TemperatureSourceIcon(source: row.dataSource, size: dense ? 10 : compact ? 11 : 12)
-                }
-            }
-        } else if let sample = row.displayedTemperature(at: now), let at = row.confirmedAt {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("上次 \(sample, specifier: "%.1f")°C").font(.headline)
-                Text(at, style: .time).font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                Text("\(temperature, specifier: "%.1f")°C").monospacedDigit()
+                    .temperatureInk(row.currentLamp(at: now)).layoutPriority(1)
+                if inlineTarget { targetMark }
+                TemperatureSourceIcon(source: row.dataSource, size: dense ? 10 : compact ? 11 : 12)
             }
         }
     }
-    private var identityAndMode: some View {
-        HStack(spacing: 4) {
-            Text(displayCode ?? row.code).fontWeight(.semibold)
-            Text("· \(row.useMode(at: now).label)").foregroundStyle(.secondary)
-            if !dense, temperature != nil, row.dataSource == "hermes", let sampled = row.confirmedAt {
-                Text("远程 · \(sampled.formatted(date: .omitted, time: .shortened))")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
-            }
-        }.lineLimit(1).minimumScaleFactor(0.8)
+    private var identity: some View {
+        Text(displayCode ?? row.code).fontWeight(.semibold).lineLimit(1)
     }
     var body: some View {
         if dense {
             HStack(alignment: .center, spacing: 8) {
                 temperatureReading.font(.system(size: 22, weight: .semibold, design: .rounded))
                     .frame(minWidth: 100, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                identityAndMode.font(.system(size: 11))
+                identity.font(.system(size: 11))
                 Spacer(minLength: 0)
             }
         } else {
@@ -97,16 +119,20 @@ struct SensorStatusView: View {
                     Spacer(minLength: 0)
                     if !compact { VinlumisActivityLogo(size: 24) }
                 }
-                identityAndMode.font(.system(size: compact ? 12 : 14))
-                progress.font(.system(size: compact ? 11 : 13, weight: .medium))
-                    .foregroundStyle(.secondary).lineLimit(1)
-                if temperature != nil, let target = row.displayedTarget(at: now) {
-                    Text("\(row.isProduct1203 ? "目标" : "提醒目标") \(target, specifier: "%.1f")°C")
-                        .font(.system(size: compact ? 10 : 12)).foregroundStyle(.secondary)
-                }
-                GasTrendView(trend: row.gas, now: now, compact: true, observing: observing, silentWhenMissing: true)
+                identity.font(.system(size: compact ? 12 : 14))
+                if !inlineTarget { targetMark }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+struct VinlumisActivityLogo: View {
+    var size: CGFloat = 40
+    var body: some View {
+        Image("VinlumisLogo", bundle: .main).renderingMode(.original)
+            .resizable().scaledToFit().frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 
@@ -125,15 +151,16 @@ struct FleetLockScreenView: View {
             if devices.count == 2 {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(devices) { row in
-                        SensorStatusView(row: row, now: now, compact: true)
+                        SensorStatusView(row: row, now: now, compact: true, inlineTarget: true)
                     }
                 }
             } else {
                 ForEach(devices) { row in
-                    SensorStatusView(row: row, now: now, dense: devices.count > 2)
+                    SensorStatusView(row: row, now: now, dense: devices.count > 2, inlineTarget: true)
                 }
             }
         }.padding(.horizontal, 14).padding(.vertical, devices.count > 2 ? 6 : 8).foregroundStyle(.white)
+            .environment(\.colorScheme, .dark)
     }
 }
 
@@ -149,16 +176,20 @@ struct IslandTemperatureView: View {
         TimelineView(.explicit(([now] + deadlines.filter { $0 > now }).sorted())) { context in
             let instant = max(now, context.date)
             let rows = FleetActivityDevice.temperatureRows(devices, at: instant)
-            if rows.indices.contains(position), let value = rows[position].displayedTemperature(at: instant) {
+            if rows.indices.contains(position), let value = rows[position].currentTemperature(at: instant) {
                 let row = rows[position]
-                let stale = row.currentTemperature(at: instant) == nil
-                HStack(spacing: 2) {
-                    if !minimal, rows.count > 1 { Text(row.code).font(.system(size: 8)) }
-                    if stale { Image(systemName: "clock").font(.system(size: minimal ? 7 : 8)).accessibilityLabel("上次") }
-                    if minimal { Text("\(value, specifier: "%.0f")°").monospacedDigit().layoutPriority(1) }
-                    else { Text("\(value, specifier: "%.1f")°").monospacedDigit().layoutPriority(1) }
-                    if !stale { TemperatureSourceIcon(source: row.dataSource, size: minimal ? 7 : 8) }
-                }.font(.system(size: 14, weight: .semibold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.75)
+                VStack(spacing: 0) {
+                    Text(row.code).font(.system(size: 8, weight: .medium))
+                        .frame(maxWidth: minimal ? 32 : 64)
+                    HStack(spacing: 2) {
+                        Group {
+                            if minimal { Text("\(value, specifier: "%.0f")°") }
+                            else { Text("\(value, specifier: "%.1f")°") }
+                        }.monospacedDigit().temperatureInk(row.currentLamp(at: instant)).layoutPriority(1)
+                        if !minimal { TemperatureSourceIcon(source: row.dataSource, size: 8) }
+                    }.font(.system(size: 14, weight: .semibold, design: .rounded))
+                }.lineLimit(1).minimumScaleFactor(0.75)
+                    .environment(\.colorScheme, .dark)
             }
         }
     }

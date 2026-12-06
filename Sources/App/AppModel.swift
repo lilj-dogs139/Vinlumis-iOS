@@ -53,11 +53,11 @@ final class AppModel: ObservableObject, Identifiable {
     private var dateAnchor: Date?
     private var currentGeneration: UInt32?
     private var lastRuleMS: UInt32?
+    private var localDisconnectAt = Date.distantPast
     private var lastBluetoothAt: Date?
     var latestBluetoothAt: Date? { lastBluetoothAt }
     private var pendingDraft = false
     private var isActive = true
-    private var restoringDecantReminder = false
     @MainActor private static var reminderAuthorization: Task<Bool, Never>?
 
     init(device: RegisteredDevice, account: String? = nil) {
@@ -93,13 +93,16 @@ final class AppModel: ObservableObject, Identifiable {
             decantTargetDraft = session.decantTarget ?? 16
             if let draft = stored.draft { targetDraft = draft; pendingDraft = true }
         }
+        if session.decantStarted != nil { session.stopDecant() }
+        prefersDecantPresentation = false
+        manualUseMode = .temperature
         session.automaticStatus = true
         session.recognizedActivity = nil
-        let priorTarget = session.reminderTarget ?? session.decantTarget ?? (session.monitoring ? session.target : nil)
+        let priorTarget = session.reminderTarget ?? (session.monitoring ? session.target : nil)
         if session.reminderID == nil {
-            session.configureReminder(target: TemperatureArrival.validTarget(priorTarget), enabled: session.temperatureRemindersEnabled)
+            session.configureReminder(target: TemperatureArrival.validTarget(priorTarget), enabled: session.remindersEnabled ?? session.monitoring)
         }
-        decantTargetDraft = TemperatureArrival.validTarget(session.reminderTarget ?? session.decantTarget ?? session.target) ?? 13
+        decantTargetDraft = TemperatureArrival.validTarget(session.reminderTarget ?? session.target) ?? 14
         lastBluetoothAt = LocalTemperatureCache.read()[id.uuidString]?.latestBluetoothAt
         bluetooth.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
@@ -139,7 +142,7 @@ final class AppModel: ObservableObject, Identifiable {
             self.save()
         }
         bluetooth.onDisconnect = { [weak self] in
-            guard let self else { return }; self.receiver.transportDisconnected(); self.session.breakContinuity()
+            guard let self else { return }; self.receiver.disconnect(); self.localDisconnectAt = Date(); self.session.breakContinuity()
             self.uptimeAnchor = nil; self.dateAnchor = nil; self.currentGeneration = nil; self.lastRuleMS = nil; self.updateActivity(source: "ble_disconnect")
         }
         bluetooth.onTarget = { [weak self] value in
@@ -222,9 +225,7 @@ final class AppModel: ObservableObject, Identifiable {
         if uptimeAnchor == nil || !continuous { uptimeAnchor = sampledMS; dateAnchor = Date() }
         let delta = Double(sampledMS &- (uptimeAnchor ?? sampledMS))/1000
         let sampleDate = (dateAnchor ?? Date()).addingTimeInterval(delta)
-        var evidencePoints = session.points.map { SensorActivity.Point(at: $0.date, values: [$0.p1, $0.p2, $0.room], segment: $0.segment.uuidString) }
-        evidencePoints.append(.init(at: sampleDate, values: values, segment: continuous ? session.points.last?.segment.uuidString ?? "new" : "new"))
-        session.recognizedActivity = activity(localPoints: evidencePoints)
+        session.recognizedActivity = nil
         let usableForAlerts = fresh && abs(sampleDate.timeIntervalSinceNow) < 90
         let notices = session.observe(values, at: sampleDate, continuous: continuous,
                                       suppressAlerts: !usableForAlerts || calibrationAlertSuppressed(sampledAt: sampleDate))
@@ -242,7 +243,7 @@ final class AppModel: ObservableObject, Identifiable {
     }
     private var prefersReceiver: Bool {
         DataSourcePolicy.prefersReceiver(receiverAt: receiver.confirmedAt, receiverFresh: receiver.fresh(at: Date()),
-            broadcastAt: broadcast.probes?.confirmedAt, broadcastFresh: broadcast.probes?.fresh(at: Date()) == true)
+            broadcastAt: broadcast.probes?.confirmedAt, broadcastFresh: broadcast.probes.map { $0.confirmedAt > localDisconnectAt && $0.fresh(at: Date()) } == true)
     }
     var useMode: DeviceUseMode { activityRow.useMode(at: Date()) }
     var appliedUseMode: DeviceUseMode? { bluetooth.modeState?.applied }
@@ -267,9 +268,6 @@ final class AppModel: ObservableObject, Identifiable {
     }
     func setUseMode(_ value: DeviceUseMode) {
         guard isActive else { return }
-        guard !DeviceDetailPolicy.requiresObservationEnd(target: value, observing: observingWine) else {
-            detailModeError = "请先结束本次醒酒"; return
-        }
         guard !bluetooth.modeBusy, !bluetooth.calibrationSessionActive, !bluetooth.calibrationBusy else {
             detailModeError = "请等待当前操作完成"; return
         }
@@ -307,10 +305,10 @@ final class AppModel: ObservableObject, Identifiable {
     }
     func retryModeWiFi() { bluetooth.retryModeWiFi() }
     var dataSource: TemperatureSource {
-        DataSourcePolicy.select(cloud: cloud, reachable: cloudReachable,
-            bleFresh: receiver.fresh(at: Date()) || broadcast.probes?.fresh(at: Date()) == true,
-            bleSampledAt: prefersReceiver ? receiver.confirmedAt : broadcast.probes?.confirmedAt, at: Date(),
-            bluetoothConnected: bluetooth.ready, bluetoothAvailable: bluetooth.isPoweredOn)
+        guard bluetooth.isPoweredOn else { return .unavailable }
+        if receiver.fresh(at: Date()) { return .bluetooth }
+        if let probes = broadcast.probes, probes.confirmedAt > localDisconnectAt, probes.fresh(at: Date()) { return .bluetooth }
+        return .unavailable
     }
     var fresh: Bool { dataSource != .unavailable }
     var average: Double? {
@@ -352,16 +350,10 @@ final class AppModel: ObservableObject, Identifiable {
         return gas
     }
     var activityRow: FleetActivityDevice {
-        let state = activity()
-        var rules = session; rules.recognizedActivity = state
-        let target = rules.activeTemperatureTarget
-        return FleetActivityDevice(id: id.uuidString, name: deviceName, code: deviceCode,
+        FleetActivityDevice(id: id.uuidString, name: deviceName, code: deviceCode,
             temperature: average, arrow: arrow, confirmedAt: confirmedAt, fresh: fresh,
-            monitoring: target != nil, target: target ?? session.target,
-            decantTarget: state.isDecanting(at: Date()) ? target : nil,
-            decantEnd: session.decantEnd, finished: session.decantEnd.map { $0 <= Date() } ?? false,
-            validUntil: validUntil, dataSource: dataSource.rawValue, gas: gasForDisplay,
-            activity: state, comparisonRole: cloud?.comparisonRole, manualUseMode: manualUseMode,
+            monitoring: true, target: session.target, decantEnd: nil, finished: false,
+            validUntil: validUntil, dataSource: dataSource.rawValue, manualUseMode: .temperature,
             reminderTarget: session.remindersEnabled == true ? session.reminderTarget : nil)
     }
     func saveTemperatureReminder() {
@@ -604,50 +596,11 @@ final class AppModel: ObservableObject, Identifiable {
         return await pending.value
     }
     func restoreDecantReminder() {
-        Task { @MainActor [weak self] in
-            guard let self, self.isActive, !self.restoringDecantReminder,
-                  let end = self.session.decantEnd, end > Date() else { return }
-            self.restoringDecantReminder = true
-            let identifier = "decant-" + self.session.id.uuidString
-            let name = self.deviceName
-            defer {
-                self.restoringDecantReminder = false
-                if self.session.decantEnd != end || self.deviceName != name { self.restoreDecantReminder() }
-            }
-            let center = UNUserNotificationCenter.current()
-            do {
-                guard await Self.authorizeReminders() else {
-                    self.message = "通知未获允许，醒酒计时仍继续"
-                    ActivityDiagnosticLog.shared.record("decant_reminder_denied", ["code": self.deviceCode])
-                    return
-                }
-                let requests = await center.pendingNotificationRequests()
-                guard self.isActive, self.session.decantEnd == end, self.deviceName == name, end > Date() else { return }
-                let body = "\(name)：已到设定的试饮提醒时间。"
-                if requests.contains(where: { request in
-                    request.identifier == identifier && request.content.body == body &&
-                    (request.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate().map { abs($0.timeIntervalSince(end)) < 2 } == true
-                }) { return }
-                let content = UNMutableNotificationContent()
-                content.title = "试饮提醒"; content.body = body; content.sound = .default
-                let delay = end.timeIntervalSinceNow
-                guard delay > 0 else { return }
-                try await center.add(UNNotificationRequest(identifier: identifier, content: content,
-                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: max(1, delay), repeats: false)))
-                guard self.isActive, self.session.decantEnd == end else {
-                    center.removePendingNotificationRequests(withIdentifiers: [identifier]); return
-                }
-                let confirmed = await center.pendingNotificationRequests().contains {
-                    $0.identifier == identifier &&
-                    ($0.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate().map { abs($0.timeIntervalSince(end)) < 2 } == true
-                }
-                ActivityDiagnosticLog.shared.record("decant_reminder_restored", ["code": self.deviceCode,
-                    "end": end.timeIntervalSince1970, "pendingConfirmed": confirmed])
-            } catch {
-                self.message = "醒酒通知未安排成功"
-                ActivityDiagnosticLog.shared.record("decant_reminder_restore_failed", ["code": self.deviceCode])
-            }
-        }
+        // Clear timers already scheduled by an earlier app without touching arrival reminders.
+        let identifiers = ["decant-" + session.id.uuidString, "decant-temperature-test-" + id.uuidString]
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
     }
     func stopDecant() {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["decant-"+session.id.uuidString])

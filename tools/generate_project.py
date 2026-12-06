@@ -6,16 +6,6 @@ import plistlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# The phone uses the exact web analysis and curve renderer; only its surrounding
-# layout and stage navigation adapt to the smaller display.
-trend_root = ROOT / "Resources" / "Trend"
-trend_root.mkdir(parents=True, exist_ok=True)
-for name in ("trend.js", "stats.css"):
-    shared = ROOT.parent / "statistics-web" / name
-    if shared.exists():
-        (trend_root / name).write_bytes(shared.read_bytes())
-    elif not (trend_root / name).is_file():
-        raise FileNotFoundError(shared)
 objects = {}
 def uid(name):
     return hashlib.sha256(name.encode()).hexdigest()[:24].upper()
@@ -36,7 +26,7 @@ def configs(name, settings):
 
 common = dict(SWIFT_VERSION="5.0", IPHONEOS_DEPLOYMENT_TARGET="17.0", SDKROOT="iphoneos",
               TARGETED_DEVICE_FAMILY="1", CLANG_ENABLE_MODULES="YES", CODE_SIGN_STYLE="Automatic",
-              MARKETING_VERSION="0.3.0", CURRENT_PROJECT_VERSION="103", GENERATE_INFOPLIST_FILE="NO",
+              MARKETING_VERSION="0.3.0", CURRENT_PROJECT_VERSION="116", GENERATE_INFOPLIST_FILE="NO",
               SWIFT_EMIT_LOC_STRINGS="YES")
 refs = {}
 for path in sorted((ROOT/"Sources").rglob("*.swift")):
@@ -49,8 +39,7 @@ products = obj("products", "PBXGroup", children=[app_product, widget_product, wa
 assets = obj("assets", "PBXFileReference", lastKnownFileType="folder.assetcatalog", path="Resources/Assets.xcassets", sourceTree="<group>")
 watch_assets = obj("watchAssets", "PBXFileReference", lastKnownFileType="folder.assetcatalog", path="Resources/WatchAssets.xcassets", sourceTree="<group>")
 privacy = obj("privacy", "PBXFileReference", lastKnownFileType="text.xml", path="Resources/PrivacyInfo.xcprivacy", sourceTree="<group>")
-trend_assets = obj("trendAssets", "PBXFileReference", lastKnownFileType="folder", path="Resources/Trend", sourceTree="<group>")
-root_group = obj("rootGroup", "PBXGroup", children=list(refs.values())+[assets, watch_assets, privacy, trend_assets, products], sourceTree="<group>")
+root_group = obj("rootGroup", "PBXGroup", children=list(refs.values())+[assets, watch_assets, privacy, products], sourceTree="<group>")
 targets = []
 for name, product, bundle, folders, info in (
     ("Vinlumis",app_product,"com.vinlumis.ios",("App","Core","Shared","Reminder"),"App-Info.plist"),
@@ -60,7 +49,7 @@ for name, product, bundle, folders, info in (
     sources = obj(name+"Sources", "PBXSourcesBuildPhase", buildActionMask=2147483647, files=files, runOnlyForDeploymentPostprocessing=0)
     frameworks = obj(name+"Frameworks", "PBXFrameworksBuildPhase", buildActionMask=2147483647, files=[], runOnlyForDeploymentPostprocessing=0)
     resources = obj(name+"Resources", "PBXResourcesBuildPhase", buildActionMask=2147483647,
-                    files=[obj(name+"Assets", "PBXBuildFile", fileRef=watch_assets if name == "VinlumisWatch" else assets)]+[obj(name+"Privacy", "PBXBuildFile", fileRef=privacy)]+([obj(name+"Trend", "PBXBuildFile", fileRef=trend_assets)] if name == "Vinlumis" else []), runOnlyForDeploymentPostprocessing=0)
+                    files=[obj(name+"Assets", "PBXBuildFile", fileRef=watch_assets if name == "VinlumisWatch" else assets)]+[obj(name+"Privacy", "PBXBuildFile", fileRef=privacy)], runOnlyForDeploymentPostprocessing=0)
     settings = dict(common, PRODUCT_BUNDLE_IDENTIFIER=bundle, PRODUCT_NAME=name, INFOPLIST_FILE=info,
                     LD_RUNPATH_SEARCH_PATHS=["$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"])
     if name == "VinlumisLiveActivity": settings.update(APPLICATION_EXTENSION_API_ONLY="YES", SKIP_INSTALL="YES", CODE_SIGN_ENTITLEMENTS="Widget.entitlements")
@@ -101,7 +90,6 @@ base = dict(CFBundleDevelopmentRegion="zh_CN", CFBundleExecutable="$(EXECUTABLE_
 (ROOT/"App-Info.plist").write_bytes(plistlib.dumps(dict(base,CFBundleDisplayName="Vinlumis",CFBundlePackageType="APPL",
     ITSAppUsesNonExemptEncryption=False, VinlumisAPNsEnvironment="$(VINLUMIS_APNS_ENVIRONMENT)",
     NSBluetoothAlwaysUsageDescription="连接驭酒仪，接收温度变化并在锁屏和灵动岛显示酒温。",UIBackgroundModes=["bluetooth-central"],
-    NSCameraUsageDescription="拍摄葡萄酒酒标，用于识别并填写本次醒酒的酒款信息。",
     NSSupportsLiveActivities=True,UILaunchScreen={},UISupportedInterfaceOrientations=["UIInterfaceOrientationPortrait"])))
 (ROOT/"Widget-Info.plist").write_bytes(plistlib.dumps(dict(base,CFBundleDisplayName="驭酒仪实时活动",CFBundlePackageType="XPC!",
     NSExtension={"NSExtensionPointIdentifier":"com.apple.widgetkit-extension"})))

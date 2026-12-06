@@ -22,7 +22,6 @@ final class FleetModel: ObservableObject {
     private var switchingAccount = false
     private let fleetActivity = FleetActivityCoordinator()
     private var last1203ActivityRow: FleetActivityDevice?
-    private var syncingWine = false
     private var syncingNames = false
     private var sceneForeground = true
     private var lastNonCriticalCloudQuery: Date?
@@ -77,18 +76,6 @@ final class FleetModel: ObservableObject {
             self.statisticsDevices.reset()
             self.registrations.reset()
         }
-        hermes.onSnapshot = { [weak self] snapshot, reachable in
-            guard let self else { return }
-            if let snapshot { guard let owner = snapshot.userID, owner == self.account && owner == self.hermes.userID else { return } }
-            for model in self.models {
-                let deviceSnapshot = snapshot?.devices.first { $0.deviceID == model.cloudHardwareID }
-                if let userID = snapshot?.userID {
-                    model.prepareWineSync(userID: userID, remote: deviceSnapshot?.wineRecords ?? [])
-                }
-                model.applyCloud(deviceSnapshot, reachable: reachable)
-            }
-            self.syncWine()
-        }
         fleetActivity.onPushToken = { [weak self] token, expires in Task { @MainActor in self?.hermes.setPush(token: token, expires: expires) } }
         hermes.hasLiveToken = { [weak self] token in self?.fleetActivity.hasLiveToken(token) == true }
         hermes.recoveryBinding = { [weak self] token, deadline in self?.fleetActivity.recoveryBinding(for: token, deadline: deadline) }
@@ -98,6 +85,9 @@ final class FleetModel: ObservableObject {
             return await self.hermes.recoverActivity(owner: self.account, recovery: request)
         }
         product1203.onBluetoothTemperature = { [weak self] at in self?.fleetActivity.receivedBluetoothSample(at: at) }
+        product1203.onNearbyMeasurementChanged = { [weak self] in
+            self?.updateFleetActivity(startIfNeeded: false, source: "1203_broadcast")
+        }
         product1203.onMeasurementChanged = { [weak self] start in
             self?.update1203Activity(startIfNeeded: start)
         }
@@ -113,27 +103,6 @@ final class FleetModel: ObservableObject {
         }
     }
     deinit { poller?.invalidate() }
-    private var preferences: [HermesDevicePreference] {
-        models.compactMap { model in
-            guard let hardware = model.cloudHardwareID else { return nil }
-            let fallback: HermesDevicePreference.Fallback?
-            if model.dataSource == .bluetooth, let at = model.confirmedAt,
-               let temperature = model.average, model.validUntil.map({ $0 > Date() }) == true {
-                fallback = .init(confirmedAt: at, temperature: temperature, arrow: model.arrow,
-                    activity: model.activity())
-            } else { fallback = nil }
-            return .init(id: model.id.uuidString, hardwareID: hardware, target: model.session.target,
-                decantTarget: model.session.decantTarget,
-                monitoring: model.session.monitoring, decantStarted: model.session.decantStarted,
-                decantEnd: model.session.decantEnd, prefersDecantPresentation: false, fallback: fallback,
-                reminderTarget: TemperatureArrival.validTarget(model.session.reminderTarget), remindersEnabled: model.session.remindersEnabled == true,
-                bluetoothPresentUntil: model.bluetooth.ready ? Date().addingTimeInterval(90) : nil,
-                lastBluetoothAt: model.latestBluetoothAt,
-                arrivalConfigurationID: model.session.reminderID,
-                arrivalEventID: model.session.arrivalEventID,
-                arrivalEventAt: model.session.arrivalEventAt)
-        }
-    }
     func setSceneForeground(_ active: Bool) {
         sceneForeground = active
         product1203.setForeground(active)
@@ -170,7 +139,7 @@ final class FleetModel: ObservableObject {
         poller?.invalidate(); poller = nil
         lastNonCriticalCloudQuery = now
         Task { @MainActor in
-            await hermes.poll(preferences)
+            await hermes.refreshAccount()
             await registrations.refresh()
             syncMemberships()
             await syncPendingRemovals()
@@ -189,31 +158,12 @@ final class FleetModel: ObservableObject {
             self.refreshCloud(force: false)
         }
     }
-    private func syncWine() {
-        guard !syncingWine, hermes.authenticated, let userID = hermes.userID else { return }
-        syncingWine = true
-        Task { @MainActor in
-            defer { syncingWine = false }
-            var changed = false
-            for model in models {
-                model.prepareWineSync(userID: userID, remote: [])
-                for record in model.wineRecords.filter({ $0.pending && $0.owner == userID }) {
-                    do {
-                        try await hermes.saveWineRecord(record)
-                        model.acknowledgeWine(record, userID: userID); changed = true
-                    } catch { model.wineSyncStatus = error.localizedDescription; break }
-                }
-            }
-            if changed { await hermes.poll(preferences) }
-        }
-    }
     private func makeModel(_ device: RegisteredDevice) -> AppModel {
         let model = AppModel(device: device, account: account)
         model.onBluetoothTemperature = { [weak self, weak model] at in
             guard let self, let model, self.models.contains(where: { $0 === model }) else { return }
             self.fleetActivity.receivedBluetoothSample(at: at)
         }
-        model.onWineChanged = { [weak self] in self?.syncWine() }
         model.onActivityChanged = { [weak self, weak model] start, source in
             self?.updateFleetActivity(startIfNeeded: start, source: "\(model?.deviceCode ?? "unknown"):\(source)")
         }
@@ -354,7 +304,6 @@ final class FleetModel: ObservableObject {
                 await registrations.ensureRegistered(model) { [weak self] in
                     guard let self else { return }
                     self.syncMemberships()
-                    await self.statisticsDevices.refresh(force: true)
                 }
             }
             if model.bluetooth.accessSupported { try? await model.bluetooth.ensureOperationAccess() }
@@ -455,7 +404,6 @@ final class FleetModel: ObservableObject {
                 guard hermes.userID == account else { return }
                 try pendingRemovals.remove(entry)
                 await registrations.refresh()
-                await statisticsDevices.refresh(force: true)
             } catch {
                 message = "设备已从手机移除；云端删除将在联网后重试"
                 return
@@ -463,7 +411,9 @@ final class FleetModel: ObservableObject {
         }
     }
     private var measurementActivityRow: FleetActivityDevice? {
-        guard let measurement = product1203.activityMeasurement else { return nil }
+        product1203.activityMeasurement.map(makeMeasurementRow)
+    }
+    private func makeMeasurementRow(_ measurement: Product1203Client.ActivityMeasurement) -> FleetActivityDevice {
         let sample = measurement.sample
         let target = sample?.targetMilli.map { Double($0) / 1000 }
         let name = measurement.name
@@ -473,18 +423,22 @@ final class FleetModel: ObservableObject {
             fresh: sample?.wineTemperature != nil && !measurement.linkInterrupted, monitoring: true, target: target ?? 0,
             decantEnd: nil, finished: false, validUntil: sample?.received.addingTimeInterval(15),
             dataSource: "bluetooth", manualUseMode: .temperature, deviceTarget: target)
+        if row.fresh, let reading = sample?.lampReading {
+            row.lampReading = .init(code: reading.value.code, sampledAt: reading.date)
+        }
         if let valid = measurement.lastValid, let temperature = valid.wineTemperature {
             row.lastLocalReading = .init(temperature: temperature, sampledAt: valid.received)
-            if row.deviceTarget == nil { row.deviceTarget = valid.targetMilli.map { Double($0) / 1000 } }
         }
         return row
     }
 
     private func update1203Activity(startIfNeeded: Bool) {
         let next = measurementActivityRow
+        let now = Date()
         // Refresh unchanged temperatures before expiry without queuing every radio frame.
         if !startIfNeeded, let next, let previous = last1203ActivityRow, next.fresh && previous.fresh,
            next.id == previous.id, next.name == previous.name, next.temperature == previous.temperature,
+           next.currentLamp(at: now) == previous.currentLamp(at: now),
            next.deviceTarget == previous.deviceTarget, let at = next.confirmedAt, let last = previous.confirmedAt,
            at >= last, at.timeIntervalSince(last) < 7 {
             updateFleetActivity(startIfNeeded: false, source: "1203_measurement", coalesceContent: true)
@@ -505,6 +459,10 @@ final class FleetModel: ObservableObject {
         let current = measurementActivityRow
         if !coalesceContent { last1203ActivityRow = current }
         if let current { rows.append(current) }
+        for sample in product1203.rows where sample.id != product1203.measuringID &&
+            (sample.publicCode != nil || sample.isKnownOnThisPhone) && sample.isFresh(at: Date()) {
+            rows.append(makeMeasurementRow(.init(id: sample.id, name: sample.title, sample: sample)))
+        }
         rows = LocalTemperatureCache.save(rows, connected: Set(models.filter { $0.bluetooth.ready }.map { $0.id.uuidString }),
             bluetoothUnavailable: Set(models.filter { !$0.bluetooth.isPoweredOn }.map { $0.id.uuidString }), at: Date())
         Task { @MainActor [weak self, rows, owner = account] in
@@ -512,9 +470,18 @@ final class FleetModel: ObservableObject {
             self.hermes.setTemperatureLease(rows, owner: owner)
         }
         fleetActivity.update(rows, startIfNeeded: startIfNeeded, source: source, coalesceContent: coalesceContent) { [weak self] in self?.message = $0 }
-        guard source != "1203_measurement" && source != "1203_measurement_stopped" else { return }
+        guard !source.hasPrefix("1203_") else { return }
         Task { @MainActor in
-            hermes.setPreferences(preferences)
+            // The existing watch relay authenticates the installation and the reminder's
+            // device ID. It does not need probe readings, wine history or cloud alerts.
+            let reminderDevices: [HermesDevicePreference] = models.compactMap { model in
+                guard model.session.remindersEnabled == true, let hardware = model.cloudHardwareID,
+                      let configuration = model.session.reminderID else { return nil }
+                return HermesDevicePreference(id: model.id.uuidString, hardwareID: hardware,
+                    target: model.session.reminderTarget ?? 14, monitoring: false,
+                    prefersDecantPresentation: false, arrivalConfigurationID: configuration)
+            }
+            hermes.setPreferences(reminderDevices)
             if !source.contains("timer") && !source.contains("hermes") {
                 await hermes.synchronize()
             }
@@ -583,8 +550,6 @@ final class FleetModel: ObservableObject {
 struct FleetView: View {
     @ObservedObject var fleet: FleetModel
     @ObservedObject private var client: HermesClient
-    @ObservedObject private var statistics: StatisticsDeviceStore
-    @ObservedObject private var registrations: DeviceRegistrationStore
     @ObservedObject private var selection: DeviceSelectionStore
     @ObservedObject private var names: PersonalDeviceNames
     @ObservedObject private var probes: Product1203Client
@@ -596,44 +561,19 @@ struct FleetView: View {
     init(fleet: FleetModel) {
         self.fleet = fleet; self.client = fleet.hermes
         self.probes = fleet.product1203
-        self.statistics = fleet.statisticsDevices; self.registrations = fleet.registrations
         self.selection = fleet.displaySelection; self.names = fleet.personalNames
     }
     private func key(_ model: AppModel) -> String { DeviceDisplaySelection.pairedKey(id: model.id, hardwareID: model.cloudHardwareID) }
-    private func remoteDevices(at now: Date) -> [StatisticsDevice] {
-        statistics.knownDevices().filter { device in
-            !fleet.models.contains { $0.cloudHardwareID == device.id } &&
-            !fleet.isPendingRemoval(device.id)
+    private func options(pairedModels: [AppModel], probeIDs: [UUID]) -> [DeviceDisplayOption] {
+        let paired = pairedModels.map { model in
+            DeviceDisplayOption(id: key(model), title: names.displayName(for: model),
+                code: names.shortName(for: model), subtitle: names.displayName(for: model))
         }
-    }
-    private func remoteRegistrations(at now: Date) -> [CloudDeviceRegistration] {
-        let known = Set(statistics.knownDevices().map(\.id))
-        return (registrations.rows ?? []).filter { row in
-            row.active && row.registered && !known.contains(row.deviceID) &&
-            !fleet.models.contains { $0.cloudHardwareID == row.deviceID } &&
-            !fleet.isPendingRemoval(row.deviceID)
-        }
-    }
-    private func options(at now: Date) -> [DeviceDisplayOption] {
-        let paired = fleet.models.map { model in
-            DeviceDisplayOption(id: key(model),
-                title: names.displayName(for: model), code: names.shortName(for: model),
-                subtitle: names.displayName(for: model))
-        }
-        let remote = remoteDevices(at: now).map { device in
-            DeviceDisplayOption(id: device.selectionID, title: device.baseName, code: device.personalName ?? device.number,
-                subtitle: "云端设备")
-        }
-        let registrationOnly = remoteRegistrations(at: now).map { row in
-            DeviceDisplayOption(id: "device:" + row.deviceID,
-                title: "驭酒仪 " + (row.personalName ?? row.number),
-                code: row.personalName ?? row.number, subtitle: "云端数据读取中")
-        }
-        let localProbes = probes.knownProbeIDs.map { id in
+        let localProbes = probeIDs.map { id in
             let title = probes.knownTitle(id)
-            return DeviceDisplayOption(id: "1203:" + id.uuidString, title: title, code: title, subtitle: "测温")
+            return DeviceDisplayOption(id: "1203:" + id.uuidString, title: title, code: title, subtitle: title)
         }
-        var owned = (paired + remote + registrationOnly + localProbes).sorted { ($0.code, $0.id) < ($1.code, $1.id) }
+        var owned = (paired + localProbes).sorted { ($0.code, $0.id) < ($1.code, $1.id) }
         var copies: [String: Int] = [:]
         for index in owned.indices {
             let base = owned[index].title
@@ -648,76 +588,35 @@ struct FleetView: View {
     }
     var body: some View {
         NavigationStack {
-            let choices = options(at: currentTime)
+            let now = max(Date(), currentTime)
+            let probeIDs = probes.homeProbeIDs(at: now)
+            let pairedModels = fleet.models.filter { $0.activityRow.isOnline(at: now) }
+            let choices = options(pairedModels: pairedModels, probeIDs: probeIDs)
             let choiceByID = Dictionary(uniqueKeysWithValues: choices.map { ($0.id, $0) })
             let focused = choices.contains { $0.id == selection.preference.focused } ? selection.preference.focused : nil
             let selected = Set(focused.map { [$0] } ?? choices.map(\.id))
             List {
-                if !choices.isEmpty {
+                if choices.count > 1 {
                     Section {
                         DeviceFocusBar(selection: selection, options: choices)
                     }.listRowBackground(Color.clear).listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
                 Section("我的设备") {
-                    ForEach(probes.knownProbeIDs.filter { selected.contains("1203:" + $0.uuidString) }, id: \.self) { id in
+                    ForEach(probeIDs.filter { selected.contains("1203:" + $0.uuidString) }, id: \.self) { id in
                         NavigationLink { Product1203MonitorView(client: probes, id: id) } label: {
                             if let row = probes.rows.first(where: { $0.id == id }) { Product1203DeviceRow(row: row) }
-                            else {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack { Text("—"); Spacer(); Text(probes.knownTargetLabel(id)) }
-                                    Text(probes.knownTitle(id) + " · 测温").font(.subheadline)
-                                }.foregroundStyle(.secondary).padding(.vertical, 5)
-                            }
                         }
                     }
-                    ForEach(fleet.models.filter { selected.contains(key($0)) }) { model in
+                    ForEach(pairedModels.filter { selected.contains(key($0)) }) { model in
                         NavigationLink { MonitorView(model: model, hermes: fleet.hermes, names: names) } label: {
-                            // AppModel already selects Hermes or BLE by validity.
-                            // Catalog presence must not replace the row or mask a
-                            // live BLE reading with an empty cloud summary.
                             DeviceSummary(model: model,
                                 shortName: choiceByID[key(model)]?.code ?? names.shortName(for: model),
                                 now: currentTime)
                         }
                             .swipeActions { Button("移除", role: .destructive) { removing = model } }
                     }
-                    ForEach(remoteDevices(at: currentTime).filter { selected.contains($0.selectionID) }) { device in
-                        NavigationLink { StatisticsDeviceView(store: statistics, client: client, deviceID: device.id) }
-                            label: {
-                                if statistics.devices(at: currentTime).contains(where: { $0.id == device.id }) {
-                                    StatisticsDeviceRow(device: device, now: currentTime,
-                                                        title: choiceByID[device.selectionID]?.title)
-                                } else {
-                                    StatisticsDevicePlaceholderRow(device: device,
-                                                                   title: choiceByID[device.selectionID]?.title)
-                                }
-                            }
-                    }
-                    ForEach(remoteRegistrations(at: currentTime).filter { selected.contains("device:" + $0.deviceID) }) { row in
-                        NavigationLink { StatisticsDeviceView(store: statistics, client: client, deviceID: row.deviceID) }
-                            label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(choiceByID["device:" + row.deviceID]?.title ?? "驭酒仪 " + row.number)
-                                        .font(.headline)
-                                    Text("云端数据读取中").font(.caption).foregroundStyle(.secondary)
-                                }.padding(.vertical, 6)
-                            }
-                    }
                     if choices.isEmpty {
-                        if statistics.loading { ProgressView("正在读取设备") }
-                        else { Text("点击＋添加附近的驭酒仪").foregroundStyle(.secondary) }
-                    }
-                    if !statistics.message.isEmpty {
-                        Button(statistics.message + " · 重试") { Task { await statistics.refresh(force: true) } }
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if fleet.models.count < DeviceRoster.capacity {
-                    let nearby = fleet.discovery.devices.filter { device in !fleet.models.contains { $0.id == device.id } }
-                    if nearby.count == 1, let device = nearby.first {
-                        Section {
-                            Button("添加" + DeviceIdentity.fallbackName(device.name)) { fleet.add(device) }
-                        }
+                        Text("正在寻找附近的驭酒仪").foregroundStyle(.secondary)
                     }
                 }
                 if !fleet.message.isEmpty { Text(fleet.message).font(.footnote).foregroundStyle(.secondary) }
@@ -739,18 +638,17 @@ struct FleetView: View {
                         .presentationDetents([.medium, .large])
                 }
                 .navigationDestination(item: $addedProbe) { id in Product1203MonitorView(client: probes, id: id) }
-                .refreshable { fleet.refreshCloud(); await statistics.refresh(force: true) }
                 .alert("移除此设备？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
                     Button("取消", role: .cancel) { removing = nil }
                     Button("删除设备", role: .destructive) { if let removing { Task { await fleet.remove(removing) } }; removing = nil }
-                } message: { Text("从我的设备移除并停止本机连接和提醒。云端同步后，之前的观察可在网页「历史设备」查看。") }
+                } message: { Text("移除后，这台手机会停止连接该设备及接收到温提醒。") }
         }
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
                 currentTime = Date()
                 fleet.product1203.expireNearby(at: currentTime)
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(15)) } catch { break }
+                    do { try await Task.sleep(for: .seconds(1)) } catch { break }
                     currentTime = Date()
                     fleet.product1203.expireNearby(at: currentTime)
                 }
@@ -759,23 +657,14 @@ struct FleetView: View {
                 if let account = client.userID { fleet.switchAccount(account) }
                 selection.switchAccount(client.userID)
                 names.switchAccount(client.userID)
-                statistics.reset()
-                registrations.reset()
-                await registrations.refresh()
                 for model in fleet.models {
                     if let hardware = model.cloudHardwareID { selection.resolveIdentity(id: model.id, hardwareID: hardware) }
-                }
-                while !Task.isCancelled {
-                    if scenePhase == .active { await statistics.refresh() }
-                    let interval: Double = statistics.catalog.map { Date().timeIntervalSince($0.receivedAt) >= 50 ? 5 : 30 } ?? 5
-                    do { try await Task.sleep(for: .seconds(interval)) } catch { break }
                 }
             }
             .onChange(of: scenePhase) { _, phase in
                 fleet.setSceneForeground(phase == .active)
                 if phase == .background, let target = fleet.product1203.session { fleet.product1203.close(target) }
-                if phase == .active { fleet.refreshActivities(); Task { await statistics.refresh(); await registrations.refresh() } }
-                else { fleet.sharedDevices.hide() }
+                if phase == .active { fleet.refreshActivities() }
             }
             .onAppear { fleet.setSceneForeground(scenePhase == .active) }
     }
@@ -789,7 +678,7 @@ private struct DeviceSummary: View {
         let row = model.activityRow
         // A newly received sample can be newer than the parent's cached tick.
         // Evaluate the captured row at render time, keeping its expiry rules.
-        let renderTime = Date()
+        let renderTime = max(Date(), now)
         VStack(alignment: .leading, spacing: 6) {
             SensorStatusView(row: row, now: renderTime, displayCode: shortName)
         }.padding(.vertical, 5)
@@ -802,19 +691,24 @@ private struct AddNearbyDeviceView: View {
     let selectProbe: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        List {
-            ForEach(probes.rows) { row in
+        TimelineView(.periodic(from: .now, by: 1)) { tick in
+          let now = max(Date(), tick.date)
+          let nearby = scanner.nearbyDevices(at: now).filter { device in !fleet.models.contains { $0.id == device.id } }
+          let liveProbes = probes.rows.filter { $0.isFresh(at: now) }
+          List {
+            ForEach(liveProbes) { row in
                 Button { selectProbe(row.id) } label: { Product1203DeviceRow(row: row) }
                     .disabled(!row.isFresh(at: Date()))
             }
             if let issue = probes.scanIssue { Text(issue).foregroundStyle(.secondary) }
-            ForEach(scanner.devices.filter { device in !fleet.models.contains { $0.id == device.id } }) { device in
+            ForEach(nearby) { device in
                 Button(DeviceIdentity.fallbackName(device.name)) {
                     if fleet.add(device) { dismiss() }
                 }
             }
-            if scanner.devices.isEmpty && probes.rows.isEmpty { Text("正在搜索附近的驭酒仪").foregroundStyle(.secondary) }
+            if nearby.isEmpty && liveProbes.isEmpty { Text("正在搜索附近的驭酒仪").foregroundStyle(.secondary) }
             if !fleet.message.isEmpty { Text(fleet.message).font(.caption).foregroundStyle(.secondary) }
+          }
         }.navigationTitle("添加附近设备").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
             .onAppear(perform: scanner.scan)
@@ -823,8 +717,6 @@ private struct AddNearbyDeviceView: View {
 
 struct AccountMoreView: View {
     @ObservedObject var client: HermesClient
-    @ObservedObject var shared: SharedDeviceStore
-    let refresh: () -> Void
     var body: some View {
         List {
             Section {
@@ -832,13 +724,8 @@ struct AccountMoreView: View {
                       systemImage: client.authenticated ? "checkmark.circle.fill" : "person.crop.circle")
                     .foregroundStyle(client.authenticated ? .green : .secondary)
             }
-            NavigationLink { HermesSettingsView(client: client, refresh: refresh) } label: {
+            NavigationLink { HermesSettingsView(client: client) } label: {
                 Label("账号", systemImage: "person.crop.circle")
-            }
-            Section("更多") {
-                NavigationLink { SharedDevicesView(client: client, store: shared) } label: {
-                    Label("远程观察", systemImage: "cloud")
-                }
             }
         }.navigationTitle("我的")
     }

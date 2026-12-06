@@ -25,7 +25,8 @@ struct ActivityRenderProbe: View {
         let deadlines = FleetActivityDevice.refreshDates(rows, at: now)
         TimelineView(.explicit(([now] + deadlines.filter { $0 > now }).sorted())) { timeline in
             let instant = max(now, timeline.date)
-            FleetLockScreenView(devices: FleetActivityDevice.visibleRows(rows, at: instant), now: instant)
+            let online = FleetActivityDevice.visibleRows(rows, at: instant)
+            if !online.isEmpty { FleetLockScreenView(devices: online, now: instant) }
         }
     }
 }

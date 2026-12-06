@@ -7,8 +7,12 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
     static let legacy = uuid("0000"), service = uuid("0100"), temperature = uuid("0101"), health = uuid("0102"), ack = uuid("0103"), target = uuid("0011")
     static let timeStatus = uuid("0002"), timeSync = uuid("0003")
     static let deviceAlias = uuid("000e")
-    struct Device: Identifiable { let peripheral: CBPeripheral; let name: String; let canPair: Bool; var id: UUID { peripheral.identifier } }
+    struct Device: Identifiable { let peripheral: CBPeripheral; let name: String; let canPair: Bool; var lastSeen = Date(); var id: UUID { peripheral.identifier } }
     @Published var devices: [Device] = []
+    func nearbyDevices(at now: Date) -> [Device] {
+        guard isPoweredOn else { return [] }
+        return devices.filter { (0..<90).contains(now.timeIntervalSince($0.lastSeen)) }
+    }
     @Published var status = "蓝牙准备中"
     @Published var ready = false
     @Published var wifiState: DeviceWiFiStatus?
@@ -35,9 +39,7 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
         characteristics[Self.calibrationComparisonCharacteristic] != nil ? Self.calibrationComparisonCharacteristic : Self.calibrationStatusCharacteristic
     }
     var calibrationComparisonSupported: Bool { calibrationSupported && characteristics[Self.calibrationComparisonCharacteristic] != nil }
-    @Published private(set) var modeState: DeviceModeState? {
-        didSet { updatePhoneRelayPolicy(blocked: pendingTemperatureUpload != nil) }
-    }
+    @Published private(set) var modeState: DeviceModeState?
     @Published private(set) var modeMessage = "设备实际模式未知"
     @Published private(set) var modeBusy = false
     private var pendingMode: DeviceUseMode?
@@ -404,7 +406,6 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
         clearConnection(); status = "正在自动恢复连接"; scheduleRetry()
     }
     func maintainConnection(confirmedAt: Date?, now: Date = Date()) {
-        ResearchBackup.shared.poll()
         guard desired != nil, ready else { return }
         if now >= backupNextPoll && backupToken == 0 && characteristics[Self.batchStatus] != nil {
             if !modeBusy { enqueue(Self.modeCharacteristic, nil) }
@@ -542,7 +543,6 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
         enqueue(Self.backupControl, ResearchBatchStatus.command(4, token: UInt32.random(in: 1...UInt32.max), value: mode))
     }
     private func clearConnection() {
-        updatePhoneRelayPolicy(blocked: true)
         pendingTemperatureUpload = nil
         if modeBusy { recordMode("disconnected") }
         modeTimeout?.cancel(); modeTimeout = nil; modeStartedAt = nil
@@ -604,7 +604,7 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
         guard let central else { return }
         guard p.identifier == desired else { central.cancelPeripheralConnection(p); return }
         peripheral = p; p.delegate = self; characteristics.removeAll(); discoveredServices.removeAll()
-        p.discoverServices([Self.legacy, Self.service, Self.backupService, Self.accessService])
+        p.discoverServices([Self.legacy, Self.service, Self.accessService])
         diagnose("discover_services"); armSetupTimeout()
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
@@ -630,7 +630,7 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard p.identifier == desired, error == nil else { status = "服务发现失败"; return }
         guard let services = p.services, services.contains(where: { $0.uuid == Self.service }) else { status = "设备需要配套 2.12 系列固件"; return }
-        for service in services { p.discoverCharacteristics([Self.temperature, Self.health, Self.ack, Self.target, Self.timeStatus, Self.timeSync, Self.deviceAlias, Self.wifiStatus, Self.wifiCommand, Self.wifiScan, Self.identityCharacteristic, Self.identifyCharacteristic, Self.registrationCharacteristic, Self.batchStatus, Self.backupControl, Self.backupData, Self.accessGrant, Self.accessControl, Self.modeCharacteristic, Self.calibrationStatusCharacteristic, Self.calibrationControlCharacteristic, Self.calibrationComparisonCharacteristic], for: service) }
+        for service in services { p.discoverCharacteristics([Self.temperature, Self.health, Self.ack, Self.target, Self.timeStatus, Self.timeSync, Self.deviceAlias, Self.wifiStatus, Self.wifiCommand, Self.wifiScan, Self.identityCharacteristic, Self.identifyCharacteristic, Self.registrationCharacteristic, Self.accessGrant, Self.accessControl, Self.modeCharacteristic, Self.calibrationStatusCharacteristic, Self.calibrationControlCharacteristic, Self.calibrationComparisonCharacteristic], for: service) }
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard p.identifier == desired, error == nil else { return }
@@ -721,29 +721,13 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
             modeMessage = "请连接设备并确认测温模式后设置上传"; return
         }
         guard state.temperatureUploadEnabled != enabled else { return }
-        if !enabled, let identity,
-           !ResearchBackup.shared.revokeBacklog(device: "i53_" + identity.hardwareID.lowercased()) {
-            modeMessage = "手机上传设置未保存，请重试"; return
-        }
         beginModeTransaction()
         pendingTemperatureUpload = enabled; pendingMode = nil; pendingModeRetry = false
         modeBusy = true; modeRequestID = state.nextRequestID
         modeExpectedRevision = state.revision; modeCommandSent = true
         modeObservingExistingTransition = false; modeDeadline = Date().addingTimeInterval(12)
         modeMessage = enabled ? "正在开启测温上传" : "正在关闭上传和 Wi-Fi"
-        updatePhoneRelayPolicy(blocked: true)
         enqueueMode(state.temperatureUploadCommand(enabled, requestID: state.nextRequestID))
-    }
-    private func updatePhoneRelayPolicy(blocked: Bool = false) {
-        guard let identity else { return }
-        let state = modeState
-        let explicitlyOff = state?.supportsTemperatureUpload == true &&
-            (state?.desired == .temperature || state?.applied == .temperature) &&
-            state?.temperatureUploadEnabled == false
-        ResearchBackup.shared.setAllowed(!blocked && !modeBusy && state?.allowsPhoneRelay == true,
-            device: "i53_" + identity.hardwareID.lowercased(),
-            decant: state?.applied != .temperature || state?.supportsTemperatureUpload == false,
-            revoke: explicitlyOff || pendingTemperatureUpload == false)
     }
     private func beginModeTransaction() {
         modeRecoveryNeeded = false
@@ -773,7 +757,6 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
         // The write may have reached hardware. Do not keep a stale "settled"
         // mode which could turn the user's next selection into a false no-op.
         modeState = nil; modeRecoveryNeeded = true
-        updatePhoneRelayPolicy(blocked: true)
         resumeModeRecovery()
         pump()
     }
@@ -816,7 +799,6 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
         modeExpectedRevision = nil; modeCommandSent = false
         modeObservingExistingTransition = false; modeMessage = message
         pendingTemperatureUpload = nil
-        updatePhoneRelayPolicy()
     }
     private static func modeDescription(_ state: DeviceModeState) -> String {
         if state.isTransitionPending { return "切换中：\(state.desired.label) · 当前仍为\(state.applied.label)" }
@@ -1456,7 +1438,6 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
                 identifyMessage = "设备身份变化，识别已取消"; disconnect(); return
             }
             identity = packet.identity; onIdentity?(packet.identity)
-            updatePhoneRelayPolicy(blocked: pendingTemperatureUpload != nil)
             guard ready, let request = identifyRequest else { return }
             if request.confirmed(by: packet) {
                 identifyMessage = "\(packet.identity.name) 正在显示大编号，随后自动恢复"
@@ -1593,7 +1574,6 @@ final class BluetoothMonitor: NSObject, ObservableObject, CBCentralManagerDelega
                 return
             }
             modeState = state
-            updatePhoneRelayPolicy(blocked: pendingTemperatureUpload != nil)
             if let enabled = pendingTemperatureUpload, let requestID = modeRequestID,
                let revision = modeExpectedRevision {
                 switch TemperatureUploadConfirmation.evaluate(state, enabled: enabled,

@@ -5,17 +5,20 @@ struct Product1203DeviceRow: View {
     let row: Product1203Client.Row
     var body: some View {
         TimelineView(.periodic(from: .now, by: 2)) { tick in
-            let fresh = row.isFresh(at: max(Date(), tick.date))
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(fresh ? degrees(row.wineTemperature) : "—").font(.title2.weight(.semibold)).monospacedDigit()
-                    if fresh { TemperatureSourceIcon(source: "bluetooth") }
-                    Spacer()
-                    Text(row.targetLabel).font(.subheadline)
-                }
-                Text(row.title + " · 测温").font(.subheadline)
-                if fresh { probeValues(row.sample.temperatures) }
-            }.foregroundStyle(.primary).padding(.vertical, 5)
+            let now = max(Date(), tick.date)
+            if row.isFresh(at: now) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(degrees(row.wineTemperature)).font(.title2.weight(.bold)).monospacedDigit()
+                            .temperatureInk(row.currentLamp(at: now))
+                        TemperatureSourceIcon(source: "bluetooth")
+                        Spacer()
+                        TargetTemperatureMark(value: row.targetLabel).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Text(row.title).font(.subheadline)
+                    probeValues(row.sample.temperatures)
+                }.foregroundStyle(.primary).padding(.vertical, 5)
+            }
         }
     }
 }
@@ -38,8 +41,7 @@ struct Product1203MonitorView: View {
     let id: UUID
     @State private var route = Product1203Presentation()
     @State private var field = ProbeField.target
-    @State private var entered = false
-    @State private var confirmSwitch = false
+    @State private var confirmConnectionChange = false
     @State private var archived: [Product1203MeasurementLog.Point] = []
     @State private var archivedScope: String?
     private var row: Product1203Client.Row? { client.rows.first { $0.id == id } }
@@ -54,18 +56,18 @@ struct Product1203MonitorView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 TimelineView(.periodic(from: .now, by: 2)) { tick in
-                    let fresh = row?.isFresh(at: max(Date(), tick.date)) == true
+                    let now = max(Date(), tick.date)
+                    let fresh = row?.isFresh(at: now) == true
                     VStack(spacing: 12) {
-                        HStack(alignment: .firstTextBaseline, spacing: 3) {
-                            Text((fresh ? row?.wineTemperature : nil).map { String(format: "%.1f", $0) } ?? "—")
-                                .font(.system(size: 78, weight: .semibold, design: .rounded)).monospacedDigit()
-                            Text("°C").font(.title2).foregroundStyle(.secondary)
-                        }
+                        DetailTemperatureReading(value: fresh ? row?.wineTemperature : nil,
+                                                 lamp: row?.currentLamp(at: now))
                         probeValues(fresh ? (row?.sample.temperatures ?? [nil,nil,nil]) : [nil,nil,nil])
                         HStack {
                             TemperatureSourceIcon(source: fresh ? "bluetooth" : nil)
                             Text(fresh ? "蓝牙" : "等待温度更新")
-                            if fresh, let status = row?.sample.drinkText { Text(status) }
+                            if fresh, let row, !row.sample.usesZoneLamp, let status = row.sample.drinkText { Text(status) }
+                            if fresh, row?.sample.usesZoneLamp == true,
+                               let code = row?.currentLamp(at: now)?.code, code == 201 || code == 210 { Text("酒温适饮") }
                         }.font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity).padding(.vertical, 24)
                         .background(.background, in: RoundedRectangle(cornerRadius: 22))
@@ -73,57 +75,52 @@ struct Product1203MonitorView: View {
                 VStack(spacing: 0) {
                     Button { edit(.target) } label: {
                         HStack {
-                            Label(client.knownTargetLabel(id), systemImage: "thermometer.medium")
+                            TargetTemperatureMark(value: client.knownTargetLabel(id))
                             Spacer(); Image(systemName: "chevron.right").font(.caption)
                         }.padding(16)
-                    }.disabled(row == nil)
+                    }.disabled(row?.isFresh(at: Date()) != true)
                     Divider().padding(.horizontal)
-                    Toggle(isOn: Binding(get: { measuring && log.remindersEnabled(for: id) }, set: { enabled in
-                        if enabled {
-                            if measuring { log.requestReminders(for: id) }
-                        } else { log.setReminders(false, for: id) }
+                    Toggle(isOn: Binding(get: { log.remindersEnabled(for: id) }, set: { enabled in
+                        client.setArrivalReminder(enabled, for: id)
                     })) {
                         VStack(alignment: .leading, spacing: 4) {
                             Label("到温提醒", systemImage: "bell")
-                            Text(measuring ? "驭酒仪转为蓝灯常亮时提醒" : "开始测温后可接收到温提醒").font(.caption).foregroundStyle(.secondary)
+                            Text(row?.sample.usesZoneLamp == true ? "降入目标区间后，两支酒温探头连续在区间内 15 秒时提醒" :
+                                row?.sample.supportsBroadcastTarget == true ? "收到蓝牙温度更新、驭酒仪转为蓝灯常亮时提醒" :
+                                (measuring ? "驭酒仪转为蓝灯常亮时提醒" : "连接设备后可接收到温提醒")).font(.caption).foregroundStyle(.secondary)
                         }
-                    }.disabled(!measuring).padding(16)
+                    }.disabled(!measuring && row?.sample.supportsBroadcastTarget != true && !log.remindersEnabled(for: id)).padding(16)
                 }.foregroundStyle(.primary).background(.background, in: RoundedRectangle(cornerRadius: 16))
                 if !log.message.isEmpty { Text(log.message).font(.footnote).foregroundStyle(.secondary) }
                 ProbeMeasurementChart(points: displayedPoints)
+                if let row, !client.hasMeasurementLink(id) {
+                    Button("连接设备") {
+                        if client.measuringID != nil && !measuring { confirmConnectionChange = true }
+                        else { edit(.connect) }
+                    }.buttonStyle(.bordered)
+                        .disabled(!row.isFresh(at: Date()) || row.connectable == false)
+                }
                 NavigationLink { ProbeRecords(log: log, id: id, archived: archived, scope: archivedScope) } label: {
                     HStack {
                         Label("测温记录", systemImage: "clock.arrow.circlepath")
                         Spacer(); Image(systemName: "chevron.right").font(.caption)
                     }.padding(18).foregroundStyle(.primary).background(.background, in: RoundedRectangle(cornerRadius: 16))
                 }.buttonStyle(.plain)
-                Button(measuring ? "结束测温" : "开始测温") {
-                    if measuring { client.stopMeasuring() }
-                    else if client.measuringID != nil { confirmSwitch = true }
-                    else { client.startMeasuring(id) }
-                }.disabled(!measuring && row?.isFresh(at: Date()) != true).buttonStyle(.bordered).frame(maxWidth: .infinity)
             }.padding(20)
         }.background(Color(uiColor: .systemGroupedBackground)).tint(.teal)
             .navigationTitle(client.knownTitle(id)).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { edit(.name) } label: { Image(systemName: "pencil") }.disabled(row == nil).accessibilityLabel("修改设备名称")
+                    Button { edit(.name) } label: { Image(systemName: "pencil") }.disabled(row?.isFresh(at: Date()) != true).accessibilityLabel("修改设备名称")
                 }
-            }
-            .onAppear {
-                guard !entered else { return }
-                entered = true
-                let firstAddition = !client.knownProbeIDs.contains(id)
-                if client.measuringID == nil { client.startMeasuring(id) }
-                if firstAddition { edit(.target) }
             }
             .task(id: log.scope) { refreshArchive() }
             .onChange(of: log.deviceID) { _, _ in refreshArchive() }
             .onChange(of: scenePhase) { _, phase in if phase == .active { refreshArchive() } }
-            .confirmationDialog("切换测温设备？", isPresented: $confirmSwitch, titleVisibility: .visible) {
-                Button("切换到此设备") { client.startMeasuring(id) }
+            .confirmationDialog("连接这台驭酒仪？", isPresented: $confirmConnectionChange, titleVisibility: .visible) {
+                Button("切换连接") { edit(.connect) }
                 Button("取消", role: .cancel) {}
-            } message: { Text("另一台 1203 的测温和到温提醒将暂停。") }
+            } message: { Text("当前设备将切换为接收广播。") }
             .modifier(ProbeEditorPresenter(client: client, route: $route, field: field))
     }
     private func edit(_ value: ProbeField) { field = value; route.open(id, client: client) }
@@ -215,7 +212,7 @@ private struct ProbeRecords: View {
     }
 }
 
-private enum ProbeField { case target, name }
+private enum ProbeField { case target, name, connect }
 
 private struct ProbeEditorPresenter: ViewModifier {
     @ObservedObject var client: Product1203Client
@@ -236,12 +233,26 @@ private struct ProbeEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String?
     @State private var saving = false
+    private var requestedName: String? {
+        guard let draft, let name = DeviceAlias.normalized(draft), name != client.alias else { return nil }
+        return name
+    }
+    private var writingName: Bool {
+        field == .name && (client.phase == .writing || client.phase == .verifying)
+    }
+    private func saveName() {
+        guard client.session == session, client.phase == .ready, let requestedName else { return }
+        saving = true
+        client.saveAlias(requestedName, in: session)
+    }
     var body: some View {
         NavigationStack {
             Form {
                 if client.session == session {
                     if client.phase == .ready, let range = client.range {
-                        if field == .target {
+                        if field == .connect {
+                            Text("已连接驭酒仪")
+                        } else if field == .target {
                             let suggested = range.midpoint.map(TemperatureRange.format) ?? TemperatureRange.defaultTargetText
                             let request = TemperatureRange(target: draft ?? suggested)
                             Section {
@@ -263,11 +274,13 @@ private struct ProbeEditor: View {
                                 }.disabled(request == nil || request == range)
                             }
                         } else if let alias = client.alias {
-                            let request = DeviceAlias.normalized(draft ?? alias)
                             TextField("设备名称", text: binding(alias))
-                            Button("保存名称") {
-                                if let request { saving = true; client.saveAlias(request, in: session) }
-                            }.disabled(request == nil || request == alias)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .submitLabel(.done).onSubmit(saveName)
+                            if let draft, DeviceAlias.normalized(draft) == nil {
+                                Text("名称最多 20 个字符、64 个 UTF-8 字节，不能包含控制字符。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
                         } else { Text("无法读取名称，请重新连接。") }
                     } else if client.phase == .waitingForButton {
                         Label("请双击驭酒仪按键", systemImage: "hand.tap")
@@ -279,10 +292,27 @@ private struct ProbeEditor: View {
                     }
                     if let message = client.message { Text(message).font(.footnote) }
                 }
-            }.navigationTitle(field == .target ? "目标温度" : "设备名称").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            }.navigationTitle(field == .connect ? "连接设备" : field == .target ? "目标温度" : "设备名称").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if field == .name {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { dismiss() }.disabled(writingName)
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("保存", action: saveName)
+                                .disabled(client.session != session || client.phase != .ready || requestedName == nil)
+                        }
+                    } else {
+                        ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                    }
+                }
         }.tint(.teal)
+            .interactiveDismissDisabled(writingName)
             .onChange(of: client.phase) { _, next in
+                if field == .connect && next == .ready {
+                    client.startMeasuring(session.device)
+                    dismiss()
+                }
                 if saving && next == .ready && client.message == "设备已读回，设置已生效" { dismiss() }
             }
             .onChange(of: client.session) { _, next in if next != session { dismiss() } }

@@ -11,7 +11,7 @@ struct SettingsView: View {
     var deviceID: String? = nil
     var personalNames: PersonalDeviceNames? = nil
     var localDeviceID: UUID? = nil
-    var expectedUseMode: () -> DeviceUseMode = { .decant }
+    var expectedUseMode: () -> DeviceUseMode = { .temperature }
     var requestTemperatureMode: () -> Void = {}
     var body: some View {
         List {
@@ -30,11 +30,6 @@ struct SettingsView: View {
                 NavigationLink { TemperatureReminderSettings(model: model) } label: {
                     Label("到温提醒", systemImage: "bell")
                 }
-                if DeviceDetailPolicy.tastingReminder(end: model.session.decantEnd, at: Date()) != nil {
-                    NavigationLink { ExistingTastingReminderSettings(model: model) } label: {
-                        Label("已有试饮提醒", systemImage: "timer")
-                    }.accessibilityIdentifier("existing-tasting-reminder-settings")
-                }
                 NavigationLink {
                     TemperatureCalibrationView(bluetooth: bluetooth, deviceName: deviceName,
                                                hardwareTail: hardwareTail,
@@ -43,39 +38,18 @@ struct SettingsView: View {
                 } label: {
                     Label("温度校准", systemImage: "thermometer.medium")
                 }.accessibilityIdentifier("temperature-calibration-settings")
-                    .disabled(model.observingWine)
-                if model.observingWine {
-                    Text("结束本次醒酒后可校准温度").font(.caption).foregroundStyle(.secondary)
-                }
                 NavigationLink { ReminderDeliverySettings(model: model) } label: {
                     Label("提醒测试", systemImage: "applewatch")
                 }.accessibilityIdentifier("reminder-test-settings")
             }
-            Section("连接与同步") {
-                NavigationLink { TemperatureUploadSettings(bluetooth: bluetooth) } label: {
-                    Label("数据上传", systemImage: "icloud.and.arrow.up")
-                }.accessibilityIdentifier("temperature-upload-settings")
-                NavigationLink { WiFiSettingsView(bluetooth: bluetooth) } label: {
-                    Label("Wi-Fi 与数据同步", systemImage: "wifi")
-                }.accessibilityIdentifier("wifi-sync-settings")
+            Section("连接") {
                 NavigationLink { DeviceConnectionDetails(model: model) } label: {
                     Label("连接详情", systemImage: "antenna.radiowaves.left.and.right")
                 }
             }
             Section("进阶功能") {
-                NavigationLink {
-                    List {
-                        Section {
-                            DeviceModeControls(model: model, includesEnvironment: true)
-                        } footer: { Text("环境对比用于记录周围环境，便于与醒酒数据比较。") }
-                    }.navigationTitle("环境对比")
-                } label: { Label("环境对比", systemImage: "leaf") }
-                    .accessibilityIdentifier("environment-settings")
                 NavigationLink { OperationLockSettings(bluetooth: bluetooth) } label: {
                     Label("共同操作", systemImage: "person.2")
-                }
-                NavigationLink { DeviceMoreView(client: client, deviceID: deviceID) } label: {
-                    Label("更多", systemImage: "ellipsis.circle")
                 }
             }
             Section("关于设备") {
@@ -91,80 +65,6 @@ struct SettingsView: View {
     }
 }
 
-struct TemperatureUploadSettings: View {
-    @ObservedObject var bluetooth: BluetoothMonitor
-    var body: some View {
-        Form {
-            Section {
-                if let state = bluetooth.modeState, state.supportsTemperatureUpload {
-                    Toggle("上传温度数据", isOn: Binding(
-                        get: { bluetooth.modeState?.temperatureUploadEnabled == true },
-                        set: { bluetooth.setTemperatureUpload($0) }))
-                        .disabled(!bluetooth.ready || bluetooth.modeBusy ||
-                            state.isTransitionPending || state.applied != .temperature || state.desired != .temperature)
-                        .accessibilityIdentifier("temperature-upload-toggle")
-                    if state.applied != .temperature || state.desired != .temperature {
-                        Text("切换到测温后可更改。醒酒上传使用原有设置。")
-                    } else if bluetooth.modeBusy {
-                        ProgressView(bluetooth.modeMessage)
-                    } else if !state.temperatureUploadEnabled {
-                        Text(state.isWiFiDriverStopped ? "上传已关闭 · Wi-Fi 已停止" : "上传已关闭 · 正在确认 Wi-Fi 停止")
-                    } else if state.isWiFiLatched || state.requiresUploadIntervention {
-                        Text("上传已暂停，请检查网络后重试")
-                        Button("重试上传") { bluetooth.retryModeWiFi() }
-                    } else { Text("每5分钟上传一批，上传后关闭 Wi-Fi。") }
-                    Text(bluetooth.modeMessage).font(.caption).foregroundStyle(.secondary)
-                } else if !bluetooth.ready {
-                    Text("靠近设备并连接蓝牙后，可查看和设置上传。")
-                } else if bluetooth.modeState == nil {
-                    Text("正在读取设备设置")
-                } else {
-                    Text("设备需要升级到支持测温上传开关的固件。")
-                }
-            } footer: {
-                Text("关闭后温度仍在设备和附近手机显示，记录保留在本地；手机也不自动代传。气体传感器在测温模式下保持关闭。")
-            }
-        }.navigationTitle("数据上传").navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-struct ExistingTastingReminderSettings: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.scenePhase) private var scenePhase
-    var body: some View {
-        Form {
-            Section("试饮提醒") {
-                TimelineView(.periodic(from: .now, by: scenePhase == .active ? 1 : 3_600)) { context in
-                    let now = max(context.date, Date())
-                    switch DeviceDetailPolicy.tastingReminder(end: model.session.decantEnd, at: now) {
-                    case let .pending(end):
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("距离提醒还有").font(.subheadline).foregroundStyle(.secondary)
-                            Text(timerInterval: now...end, countsDown: true)
-                                .font(.title.weight(.medium)).monospacedDigit()
-                                .accessibilityIdentifier("tasting-reminder-countdown")
-                            Text(end, format: .dateTime.month().day().hour().minute())
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.padding(.vertical, 8)
-                    case let .due(end):
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("已到提醒时间").accessibilityIdentifier("tasting-reminder-due")
-                            Text(end, format: .dateTime.month().day().hour().minute())
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    case nil:
-                        Text("当前没有试饮提醒").foregroundStyle(.secondary)
-                    }
-                }
-                if model.session.decantEnd != nil {
-                    Button("取消试饮提醒", role: .destructive, action: model.stopDecant)
-                        .accessibilityIdentifier("cancel-existing-tasting-reminder")
-                }
-            }
-        }.navigationTitle("试饮提醒").navigationBarTitleDisplayMode(.inline)
-    }
-}
-
 private struct DeviceConnectionDetails: View {
     @ObservedObject var model: AppModel
     var body: some View {
@@ -175,13 +75,6 @@ private struct DeviceConnectionDetails: View {
                 if let sampled = model.confirmedAt {
                     LabeledContent("最后采样", value: sampled.formatted(date: .abbreviated, time: .standard))
                 }
-            }
-            Section("设备工作状态") {
-                Text(model.modeStatusText).font(.subheadline)
-            }
-            Section("记录同步") {
-                Text(model.wineSyncStatus.isEmpty ? "暂无待同步的醒酒记录" : model.wineSyncStatus)
-                    .font(.subheadline)
             }
         }.navigationTitle("连接详情")
     }
@@ -276,23 +169,6 @@ private struct ScreenNameSettings: View {
         }.navigationTitle("设备屏幕名称")
             .onAppear { draft = bluetooth.screenName ?? ""; bluetooth.beginOperationSession() }
             .onDisappear { bluetooth.endOperationSession() }
-    }
-}
-
-private struct DeviceMoreView: View {
-    let client: HermesClient?
-    let deviceID: String?
-    var body: some View {
-        List {
-            if let client, let deviceID {
-                NavigationLink("远程共享") {
-                    ScrollView {
-                        DeviceSharingControl(client: client, deviceID: deviceID)
-                            .padding(20)
-                    }.navigationTitle("远程共享")
-                }
-            }
-        }.navigationTitle("更多")
     }
 }
 

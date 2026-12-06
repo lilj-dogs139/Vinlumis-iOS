@@ -6,7 +6,7 @@ import UIKit
 final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        if notification.request.content.userInfo["wineNotice"] as? String == "ready" || notification.request.identifier.hasPrefix("decant-") {
+        if notification.request.content.userInfo["wineNotice"] as? String == "ready" {
             DispatchQueue.main.async { UINotificationFeedbackGenerator().notificationOccurred(.success) }
         }
         completionHandler([.banner,.sound])
@@ -25,8 +25,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
                 FleetView(fleet: fleet)
                     .tabItem { Label("设备", systemImage: "thermometer.medium") }
                 NavigationStack {
-                    AccountMoreView(client: fleet.hermes, shared: fleet.sharedDevices,
-                                    refresh: { fleet.refreshCloud() })
+                    AccountMoreView(client: fleet.hermes)
                 }.tabItem { Label("我的", systemImage: "person.crop.circle") }
             }
         }

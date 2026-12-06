@@ -11,22 +11,7 @@ struct WineLiveActivity: Widget {
         }
     }
     private func currentDevices(_ context: ActivityViewContext<WineActivity>) -> [FleetActivityDevice] {
-        if let rows = context.state.fleetDevices { return LocalTemperatureCache.merge(rows, at: Date()) }
-        // Existing activities remain decodable while the app migrates them into one card.
-        if let decants = context.state.decantDevices {
-            return decants.map { row in
-                FleetActivityDevice(id: row.id, name: row.name, code: row.code, temperature: row.temperature,
-                    arrow: row.arrow, confirmedAt: row.confirmedAt, fresh: row.fresh,
-                    monitoring: false, target: context.state.target, decantTarget: row.decantTarget,
-                    decantEnd: row.end, finished: row.finished)
-            }
-        }
-        return [FleetActivityDevice(id: context.attributes.sessionID,
-            name: context.state.deviceName ?? context.attributes.deviceName ?? "驭酒仪",
-            code: context.state.deviceCode ?? "酒", temperature: context.state.temperature,
-            arrow: context.state.arrow, confirmedAt: context.state.confirmedAt, fresh: context.state.fresh,
-            monitoring: true, target: context.state.target, decantEnd: context.state.decantEnd,
-            finished: context.state.decantEnd.map { $0 <= Date() } ?? false)]
+        LocalTemperatureCache.merge(context.state.fleetDevices ?? [], at: Date())
     }
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: WineActivity.self) { context in

@@ -29,6 +29,56 @@ import SQLite3
         sample(1,1); sample(6,0); sample(11,1); sample(11,1); sample(16,1)
         precondition(notices == 1 && log.points.count == 1 && log.points.last?.average == 20)
         precondition(log.points[0].start == base.addingTimeInterval(1) && log.points[0].end == clock)
+        let observer = Product1203MeasurementLog(directory: directory, defaults: defaults, now: { clock }) { _, device, target in
+            precondition(device == other && target == 14000)
+            notices += 1
+        }
+        observer.switchAccount("observer")
+        defaults.set(true, forKey: "vinlumis.1203.ready.\(observer.scope).\(other)")
+        observer.migrateBroadcastReminder(for: other)
+        precondition(observer.broadcastReminders == [other])
+        func radio(_ second: UInt32, _ drink: UInt8, _ target: Int32? = 14000, _ valid: Bool = true) {
+            observer.receivedBroadcastForReminder(id: other, name: "VIN01", tick: Double(second),
+                uptime: second, drink: drink, target: target, probesValid: valid)
+        }
+        radio(1, 1); radio(6, 0); radio(11, 1); radio(11, 1); radio(16, 1)
+        precondition(notices == 2 && observer.points.isEmpty && observer.deviceID == nil)
+        radio(21, 0); radio(26, 1, 15000); radio(31, 0); radio(36, 1, nil)
+        radio(41, 0); radio(46, 1, 14000, false); radio(51, 0); radio(81, 1)
+        radio(86, 0); observer.resetObservedArrivals(); radio(91, 1)
+        radio(96, 0)
+        observer.receivedBroadcastForReminder(id: other, name: "VIN01", tick: 96.01,
+            uptime: 101, drink: 1, target: 14000, probesValid: true)
+        for (start, finish, delivered) in [(3.30, 6.70, true), (1.65, 8.35, true), (3.30, 3.31, false)] {
+            observer.resetObservedArrivals()
+            let before = notices
+            for (tick, sec, state) in [(start, 5, 0), (finish, 10, 1), (finish + 0.05, 10, 1)] {
+                observer.receivedBroadcastForReminder(id: other, name: "VIN01", tick: tick, uptime: UInt32(sec),
+                    drink: UInt8(state), target: 14000, probesValid: true, interleavedLampFrame: true)
+            }
+            precondition(notices == before + (delivered ? 1 : 0))
+        }
+        // A V3-only receiver sees blue immediately, but only notifies on confirmed entry.
+        for (version, yellow) in [(40,207), (41,100)] {
+            observer.resetObservedArrivals()
+            let initialNotices = notices
+            var frame = Data([255,255,86,76,3,0,1,UInt8(version),5,85,140,0,140,0,250,0,0,176,54,0,0,0,0,0,0])
+            for (second, code, state) in [(0,yellow,0), (5,210,0), (10,210,0), (15,210,0),
+                                          (20,201,1), (25,201,1)] {
+                frame[8] = 5 | UInt8(state << 6)
+                frame[16] = UInt8(code)
+                frame[21] = UInt8(second)
+                let sample = Broadcast(frame)!
+                observer.receivedBroadcastForReminder(id: other, name: "VIN01", tick: Double(second),
+                    uptime: sample.uptime, drink: sample.drink, target: sample.broadcastTarget,
+                    probesValid: true, interleavedLampFrame: true)
+                precondition(notices == initialNotices + (second >= 20 ? 1 : 0))
+            }
+        }
+        notices = 2
+        observer.switchAccount("other-account"); radio(96, 0); radio(101, 1)
+        precondition(notices == 2 && observer.broadcastReminders.isEmpty)
+        notices = 1
         sample(21,2); sample(26,1)
         precondition(notices == 1)
         sample(31,0); sample(61,1)

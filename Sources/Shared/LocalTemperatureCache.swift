@@ -165,41 +165,12 @@ enum LocalTemperatureCache {
         // A render host needs only a read handle to an atomic, app-authored
         // roster. Never let an inability to create/flock a file erase that view.
         guard let directory = directory(create: false) else { return [] }
-        guard let visible = withEntries(in: directory, write: false, { entries in
+        return withEntries(in: directory, write: false) { entries in
             mergeAndRemember(rows, entries: &entries, at: now)
-        }) else { report("read_failed"); return [] }
-        if rows.contains(where: { $0.dataSource == "hermes" }) {
-            // Best effort; late remote packets must not erase a newer watermark.
-            return withEntries(in: directory, write: true) { mergeAndRemember(rows, entries: &$0, at: now) } ?? visible
-        }
-        report("read_succeeded")
-        return visible
+        } ?? []
     }
     static func mergeAndRemember(_ rows: [FleetActivityDevice], entries: inout [String: Entry], at now: Date) -> [FleetActivityDevice] {
-        // Cloud activity updates only contain server-backed devices. Local measurement
-        // membership comes from the current account's app-owned cache even when
-        // an earlier activity revision still contains a stopped measurement.
-        let incomingIDs = Set(rows.filter { !$0.isProduct1203 }.map(\.id))
-        let localMeasurements = entries.values.map(\.row).filter { $0.isProduct1203 || !incomingIDs.contains($0.id) }
-        let merged = rows.filter { !$0.isProduct1203 }.compactMap { row -> FleetActivityDevice? in
-            guard var entry = entries[row.id] else { return nil }
-            if row.dataSource == "hermes" {
-                entry.remoteRow = newestRemote(row, previous: entry.remoteRow ?? (entry.row.dataSource == "hermes" ? entry.row : nil), at: now)
-                entries[row.id] = entry
-            }
-            var result = merge(row, local: entry, at: now)
-            // A server-side Bluetooth fallback is not proof that this phone
-            // saw that measurement. Only the app-owned entry can establish it.
-            result.lastLocalReading = entry.row.localReading
-            if result.dataSource == "bluetooth" {
-                result.temperature = result.lastLocalReading?.temperature
-                result.confirmedAt = result.lastLocalReading?.sampledAt
-                result.validUntil = entry.row.validUntil
-                result.fresh = entry.bluetoothUnavailable != true && entry.row.dataSource == "bluetooth" &&
-                    entry.row.confirmedAt == result.confirmedAt && entry.row.currentTemperature(at: now) != nil
-            }
-            return result
-        }
-        return FleetActivityDevice.visibleRows(localMeasurements + merged, at: now)
+        let local = entries.values.filter { $0.bluetoothUnavailable != true }.map(\.row)
+        return FleetActivityDevice.visibleRows(local, at: now)
     }
 }

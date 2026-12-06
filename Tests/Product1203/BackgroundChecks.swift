@@ -15,7 +15,9 @@ import Foundation
         let temp = CBCharacteristic(Product1203Client.temperatureID, .notify)
         let range = CBCharacteristic(Product1203Client.rangeID, [.read, .write])
         let alias = CBCharacteristic(Product1203Client.aliasID, [.read, .write])
-        let service = CBService([access, range, temp, alias])
+        let target = CBCharacteristic(Product1203Client.sampleTargetID, .read)
+        let lamp = CBCharacteristic(Product1203Client.sampleLampID, .read)
+        let service = CBService([access, range, temp, alias, target, lamp])
         let packet: [UInt8] = [255,255,86,76,1,0,1,35,5,72, 10,1, 12,1, 20,1, 0, 8,0,0,0, 60,0,0,0]
 
         func advertise(_ peripheral: CBPeripheral, _ bytes: [UInt8]) {
@@ -31,8 +33,9 @@ import Foundation
             field.value = bytes
             client.peripheral(p, didUpdateValueFor: field, error: nil)
         }
-        func notify(_ client: Product1203Client, _ p: CBPeripheral, _ uptime: UInt32, _ probe1: UInt8 = 11, drink: UInt8 = 0, missing: Bool = false) {
+        func notify(_ client: Product1203Client, _ p: CBPeripheral, _ uptime: UInt32, _ probe1: UInt8 = 11, drink: UInt8 = 0, missing: Bool = false, version: UInt8 = 35) {
             var body = Data(packet[4...16])
+            body[3] = version
             body[6] = probe1
             if missing { body[6] = 0; body[7] = 128 }
             body[12] = drink
@@ -55,7 +58,12 @@ import Foundation
         read(client, vin01, access, Data([0]))
         precondition(vin01.notificationRequests.isEmpty && central.cancellations == [vin01.identifier])
         vin01.state = .disconnected; client.centralManager(central, didDisconnectPeripheral: vin01, error: nil)
-        client.stopMeasuring(); client.startMeasuring(vin01.identifier)
+        client.stopMeasuring()
+        var nextAdvertisement = packet
+        nextAdvertisement[21] += 1
+        clock += 1
+        advertise(vin01, nextAdvertisement)
+        client.startMeasuring(vin01.identifier)
         vin01.state = .connected; client.centralManager(central, didConnect: vin01)
         finishDiscovery(client, vin01); read(client, vin01, access, Data([1]))
         precondition(vin01.notificationRequests == [true])
@@ -137,7 +145,7 @@ import Foundation
         vin01.state = .connected; client.centralManager(central, didConnect: vin01)
         finishDiscovery(client, vin01)
         notify(client, vin01, 5); notify(client, vin01, 10)
-        precondition(client.activityMeasurement?.sample?.sample.uptime == 340)
+        precondition(client.activityMeasurement?.sample == nil)
         clock += 5; notify(client, vin01, 15)
         precondition(client.activityMeasurement?.sample?.sample.uptime == 15)
         vin01.state = .disconnected; client.centralManager(central, didDisconnectPeripheral: vin01, error: nil)
@@ -145,7 +153,7 @@ import Foundation
         vin01.state = .connected; client.centralManager(central, didConnect: vin01)
         finishDiscovery(client, vin01)
         notify(client, vin01, 45); notify(client, vin01, 50)
-        precondition(client.activityMeasurement?.sample?.sample.uptime == 15)
+        precondition(client.activityMeasurement?.sample == nil)
         clock += 5; notify(client, vin01, 55)
         precondition(client.activityMeasurement?.sample?.sample.uptime == 55)
 
@@ -200,6 +208,40 @@ import Foundation
         finishDiscovery(upgrade, other)
         clock += 5; notify(upgrade, other, 85)
         precondition(upgrade.activityMeasurement?.sample?.sample.uptime == 85)
+        // GATT only. A second phone changed the target while the first phone was sleeping.
+        upgrade.setForeground(false)
+        clock += 5; notify(upgrade, other, 90, version: 38)
+        precondition(other.lastRead === target)
+        read(upgrade, other, target, Data([90,0,0,0,0xb0,0x36,0,0]))
+        precondition(upgrade.activityMeasurement?.sample?.targetMilli == 14000)
+        clock += 5; notify(upgrade, other, 95, version: 38)
+        precondition(upgrade.activityMeasurement?.sample?.targetMilli == 14000)
+        read(upgrade, other, target, Data([95,0,0,0,0x80,0x3e,0,0]))
+        precondition(upgrade.activityMeasurement?.sample?.targetMilli == 16000)
+        clock += 5; notify(upgrade, other, 100, drink: 1, version: 38)
+        read(upgrade, other, target, Data([95,0,0,0,0x80,0x3e,0,0]))
+        precondition(upgrade.activityMeasurement?.sample?.sample.uptime == 100 &&
+                     upgrade.activityMeasurement?.sample?.targetMilli == 16000)
+        for sec: UInt32 in [105,110,115,120] {
+            clock += 5; notify(upgrade, other, sec, version: 38)
+            precondition(upgrade.activityMeasurement?.sample?.sample.uptime == sec)
+        }
+        read(upgrade, other, target, Data([105,0,0,0,0xb0,0x36,0,0]))
+        precondition(upgrade.activityMeasurement?.sample?.targetMilli == 16000)
+        clock += 5; notify(upgrade, other, 125, version: 39)
+        precondition(other.lastRead === lamp && upgrade.activityMeasurement?.sample?.sample.uptime == 125)
+        let temperatureAt = upgrade.activityMeasurement!.sample!.received
+        var lampUpdates = 0
+        upgrade.onMeasurementChanged = { start in precondition(!start); lampUpdates += 1 }
+        read(upgrade, other, lamp, Data([125,0,0,0,156]))
+        precondition(lampUpdates == 1 && upgrade.activityMeasurement?.sample?.lampReading?.value.code == 156 &&
+                     upgrade.activityMeasurement?.sample?.lampReading?.date == temperatureAt)
+        read(upgrade, other, lamp, Data([125,0,0,0,156]))
+        precondition(lampUpdates == 1 && upgrade.activityMeasurement?.sample?.received == temperatureAt)
+        upgrade.onMeasurementChanged = nil
+        clock += 5; notify(upgrade, other, 130, drink: 1, version: 39)
+        read(upgrade, other, lamp, Data([125,0,0,0,156]))
+        precondition(upgrade.rows.first(where: { $0.id == other.identifier })?.lampReading == nil)
         print("1203 notification subscription, 41 background samples, freshness, reconnect, settings sharing, restore and isolation passed.")
     }
 }

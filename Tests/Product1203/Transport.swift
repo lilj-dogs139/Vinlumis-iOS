@@ -3,11 +3,22 @@ import Foundation
 final class Product1203MeasurementLog {
     private(set) var devices: [UUID] = []
     private(set) var breaks = 0
+    var broadcastReminders = Set<UUID>()
+    var receivedTargets: [Int32?] = []
+    func migrateBroadcastReminder(for id: UUID) {}
+    func receivedBroadcastForReminder(id: UUID, name: String, tick: TimeInterval, uptime: UInt32,
+                                     drink: UInt8, target: Int32?, probesValid: Bool, interleavedLampFrame: Bool = false) { receivedTargets.append(target) }
+    func requestReminders(for id: UUID, broadcast: Bool, completion: @escaping () -> Void) {
+        if broadcast { broadcastReminders.insert(id) }; completion()
+    }
+    func setReminders(_ enabled: Bool, for id: UUID) { if !enabled { broadcastReminders.remove(id) } }
+    func resetObservedArrivals() {}
+    func resetObservedArrival(_ id: UUID) {}
     func switchAccount(_ id: String?) { devices.removeAll() }
     func breakContinuity() { breaks += 1 }
     func maintainHistory() {}
     func accept(device: UUID, name: String, at: Date, uptime: UInt32, temperatures: [Int16?],
-                targetMilli: Int32?, drink: UInt8) { devices.append(device) }
+                targetMilli: Int32?, drink: UInt8, requiresTarget: Bool = false) { devices.append(device) }
 }
 
 // A scripted peripheral exercises the production delegate methods without a radio.
@@ -15,6 +26,8 @@ protocol CBCentralManagerDelegate: AnyObject {}
 protocol CBPeripheralDelegate: AnyObject {}
 struct CBUUID: Hashable { let string: String }
 let CBAdvertisementDataManufacturerDataKey = "manufacturer"
+let CBAdvertisementDataLocalNameKey = "localName"
+let CBAdvertisementDataIsConnectable = "connectable"
 let CBCentralManagerScanOptionAllowDuplicatesKey = "duplicates"
 let CBCentralManagerOptionRestoreIdentifierKey = "restore"
 let CBCentralManagerRestoredStatePeripheralsKey = "peripherals"

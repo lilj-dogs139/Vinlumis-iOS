@@ -3,6 +3,15 @@ import Foundation
 enum DeviceAlias {
     static let characteristicID = "8438AE03-296D-4DF2-A790-270014359CA7"
 
+    // Only a product code is public on the radio. Other aliases are read
+    // from the bonded GATT characteristic, within the selected account.
+    static func publicCode(_ name: String?) -> String? {
+        guard let name, name.hasPrefix("VIN") else { return nil }
+        let digits = name.utf8.dropFirst(3)
+        guard (2...8).contains(digits.count), digits.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return name
+    }
+
     static func normalized(_ input: String) -> String? {
         let value = input.trimmingCharacters(in: CharacterSet.whitespaces.subtracting(.controlCharacters))
             .precomposedStringWithCanonicalMapping
@@ -25,13 +34,58 @@ enum DeviceAlias {
     }
 }
 
+extension ProbeLamp {
+    var legacyDrink: UInt8? {
+        switch code {
+        case 0...200: return 0
+        case 201: return 1
+        case 202: return 2
+        default: return nil
+        }
+    }
+
+    // A temperature notification or V2 frame can rule out a cached light before
+    // the next lamp snapshot arrives. The colour itself still comes from VIN01.
+    func conflicts(with sample: Broadcast) -> Bool {
+        guard sample.usesZoneLamp else {
+            return sample.drink <= 2 && legacyDrink.map { $0 != sample.drink } == true
+        }
+        guard let first = sample.temperatures[0], let second = sample.temperatures[1] else {
+            return code != 203 && code != 209
+        }
+        if sample.drink == 1 { return code != 201 }
+        if code == 201 || ((code == 100 || code == 207) && sample.drink != 0) || (code == 208 && sample.drink == 0) { return true }
+        guard let target = sample.broadcastTarget else { return false }
+        // VIN01 only publishes a target for a ±1°C range. Radio readings are
+        // rounded to 0.1°C, so leave borderline comparisons to the lamp driver.
+        let low = Int64(target) - 1000, high = Int64(target) + 1000
+        let coolest = Int64(min(first, second)) * 100, warmest = Int64(max(first, second)) * 100
+        switch code {
+        case 100, 207: return coolest + 50 < low || warmest + 50 <= high
+        case 208: return coolest - 50 >= low
+        case 210: return coolest + 50 < low || warmest - 50 > high
+        default: return false
+        }
+    }
+}
+
 struct Broadcast: Equatable {
     static let serviceID = "8438AE01-296D-4DF2-A790-270014359CA7"
     static let accessID = "8438AE04-296D-4DF2-A790-270014359CA7"
     static let rangeID = "8438AE02-296D-4DF2-A790-270014359CA7"
     static let temperatureID = "8438AE05-296D-4DF2-A790-270014359CA7"
+    static let sampleTargetID = "8438AE06-296D-4DF2-A790-270014359CA7"
+    static let sampleLampID = "8438AE07-296D-4DF2-A790-270014359CA7"
 
     let firmware: String
+    let supportsBroadcastTarget: Bool
+    let supportsLamp: Bool
+    let lampPalette: ProbeLamp.Palette
+    var usesZoneLamp: Bool { lampPalette != .gradient }
+    let carriesLamp: Bool
+    let lamp: ProbeLamp?
+    let carriesTarget: Bool
+    let broadcastTarget: Int32?
     let supportsTemperatureNotifications: Bool
     let flags: UInt8
     let percent: Int?
@@ -42,8 +96,12 @@ struct Broadcast: Equatable {
 
     init?(_ data: Data) {
         let bytes = Array(data)
-        guard bytes.count == 25, bytes.starts(with: [0xff, 0xff, 0x56, 0x4c, 1]) else { return nil }
-        self.init(body: Array(bytes[4...16]), reset: readWord(bytes, 17), uptime: readWord(bytes, 21))
+        guard bytes.count == 25, bytes.starts(with: [0xff, 0xff, 0x56, 0x4c]),
+              bytes[4] == 1 || (bytes[4] == 2 && (bytes[5], bytes[6], bytes[7]) >= (0, 1, 38)) ||
+              (bytes[4] == 3 && (bytes[5], bytes[6], bytes[7]) >= (0, 1, 39)) else { return nil }
+        let field = readWord(bytes, 17)
+        self.init(body: Array(bytes[4...16]), reset: bytes[4] == 1 ? field : 0,
+                  uptime: readWord(bytes, 21), target: bytes[4] >= 2 ? Int32(bitPattern: field) : nil)
     }
 
     // Firmware 0.1.35 sends the advertisement's status bytes followed by
@@ -51,11 +109,34 @@ struct Broadcast: Equatable {
     init?(notification: Data, lastReset: UInt32) {
         let bytes = Array(notification)
         guard bytes.count == 17, bytes[0] == 1 else { return nil }
-        self.init(body: Array(bytes.prefix(13)), reset: lastReset, uptime: readWord(bytes, 13))
+        let uptime = readWord(bytes, 13)
+        self.init(body: Array(bytes.prefix(13)), reset: lastReset, uptime: uptime)
         guard supportsTemperatureNotifications else { return nil }
     }
 
-    private init(body bytes: [UInt8], reset: UInt32, uptime: UInt32) {
+    struct TargetSnapshot { let value: Int32? }
+    static func targetSnapshot(in data: Data?, uptime: UInt32) -> TargetSnapshot? {
+        guard let bytes = data.map(Array.init), bytes.count == 8, readWord(bytes, 0) == uptime else { return nil }
+        let value = Int32(bitPattern: readWord(bytes, 4))
+        return TargetSnapshot(value: value == .min ? nil : value)
+    }
+
+    static func lampSnapshot(_ data: Data?, palette: ProbeLamp.Palette) -> (uptime: UInt32, lamp: ProbeLamp?)? {
+        guard let bytes = data.map(Array.init), bytes.count == 5 else { return nil }
+        return (readWord(bytes, 0), ProbeLamp(bytes[4], palette: palette))
+    }
+
+    private init(body bytes: [UInt8], reset: UInt32, uptime: UInt32, target: Int32? = nil) {
+        let version = (bytes[1], bytes[2], bytes[3])
+        supportsLamp = version >= (0, 1, 39)
+        if version >= (0, 1, 41) { lampPalette = .pulsingYellow }
+        else if version >= (0, 1, 40) { lampPalette = .steadyYellow }
+        else { lampPalette = .gradient }
+        carriesLamp = bytes[0] == 3
+        lamp = carriesLamp ? ProbeLamp(bytes[12], palette: lampPalette) : nil
+        supportsBroadcastTarget = (bytes[1], bytes[2], bytes[3]) >= (0, 1, 38)
+        carriesTarget = target != nil
+        broadcastTarget = target == Int32.min ? nil : target
         firmware = "\(bytes[1]).\(bytes[2]).\(bytes[3])"
         supportsTemperatureNotifications = (bytes[1], bytes[2], bytes[3]) >= (0, 1, 35)
         flags = bytes[4]
@@ -64,7 +145,13 @@ struct Broadcast: Equatable {
             let t = Int16(bitPattern: UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8)
             return t == .min ? nil : t
         }
-        drink = bytes[12]
+        if carriesLamp && lampPalette != .gradient {
+            // The light changes immediately. The firmware confirms readiness separately.
+            let confirmed = flags >> 6
+            drink = confirmed <= 2 ? confirmed : 255
+        } else {
+            drink = carriesLamp ? (lamp?.legacyDrink ?? 255) : bytes[12]
+        }
         self.reset = reset
         self.uptime = uptime
     }

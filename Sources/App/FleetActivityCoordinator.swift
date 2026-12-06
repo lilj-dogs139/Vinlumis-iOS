@@ -347,12 +347,18 @@ final class FleetActivityCoordinator {
                 onError: @escaping (String) -> Void) {
         let now = Date()
         let rows = FleetActivityDevice.visibleRows(devices, at: now)
+        let explicitStop = source == "1203_measurement_stopped" || source.hasSuffix(":user_end")
         if source == "1203_measurement_stopped" || source.hasSuffix(":user_end") {
             if rows.isEmpty { apply(.disarm, reason: "measurement_stopped") }
             else { recent = nil; recoveryEpoch += 1 }
         }
         refreshTimer?.invalidate(); refreshTimer = nil
-        if let deadline = FleetActivityDevice.nextRefresh(rows, at: now) {
+        // Keep the existing ActivityKit token eligible for short background reconnections.
+        // An empty content state contains no device, and the server retains the original
+        // ten-minute restart contract. The widget renders only online rows.
+        let grace = !explicitStop && rows.isEmpty ? anchor?.deadline : nil
+        let graceDeadline = grace.flatMap { $0 > now ? $0 : nil }
+        if let deadline = FleetActivityDevice.nextRefresh(rows, at: now) ?? graceDeadline {
             let timer = Timer(timeInterval: max(0.05, deadline.timeIntervalSince(now)), repeats: false) { [weak self] _ in
                 self?.update(rows, startIfNeeded: false, source: "temperature_deadline", onError: onError)
             }
@@ -361,7 +367,7 @@ final class FleetActivityCoordinator {
         }
         // The cache and deadlines above receive *every* accepted measurement.
         // Only redundant ActivityKit submissions are rate-limited.
-        if coalesceContent { return }
+        if coalesceContent, !rows.isEmpty { return }
         let first = rows.first
         for change in dataProbe.changes(devices, at: now) {
             var fields = change; fields["source"] = source
@@ -387,7 +393,7 @@ final class FleetActivityCoordinator {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         let refresh = UIApplication.shared.applicationState == .active &&
             UserDefaults.standard.string(forKey: "fleetActivityRenderedBuild") != build
-        guard state != lastState || startIfNeeded || refresh else {
+        guard state != lastState || startIfNeeded || refresh || (rows.isEmpty && graceDeadline == nil) else {
             log.record("update_skipped_unchanged", ["source": source], throttleKey: "unchanged:" + source)
             return
         }
@@ -396,7 +402,7 @@ final class FleetActivityCoordinator {
         newestRevision = revision
         var submitted = state
         submitted.diagnosticRevision = revision; submitted.diagnosticSubmittedAt = now
-        let content = ActivityContent(state: submitted, staleDate: FleetActivityDevice.nextRefresh(rows, at: now), relevanceScore: 100)
+        let content = ActivityContent(state: submitted, staleDate: FleetActivityDevice.nextRefresh(rows, at: now) ?? graceDeadline, relevanceScore: rows.isEmpty ? 0 : 100)
         outstanding.insert(revision)
         log.record("operation_queued", ["revision": revision, "source": source, "depth": outstanding.count,
             "startIfNeeded": startIfNeeded, "buildRefresh": refresh,
@@ -423,6 +429,11 @@ final class FleetActivityCoordinator {
             existing.forEach(self.observe)
             let unified = self.survivor(existing)
             if rows.isEmpty {
+                if let unified, graceDeadline != nil {
+                    await unified.update(content)
+                    self.record([], action: "offline", build: build)
+                    return
+                }
                 for activity in existing { await self.end(activity, reason: "no_rows", revision: revision) }
                 self.record(rows, action: "ended", build: build)
                 return

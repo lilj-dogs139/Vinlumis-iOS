@@ -24,8 +24,6 @@
 	<false/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>连接驭酒仪，接收温度变化并在锁屏和灵动岛显示酒温。</string>
-	<key>NSCameraUsageDescription</key>
-	<string>拍摄葡萄酒酒标，用于识别并填写本次醒酒的酒款信息。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

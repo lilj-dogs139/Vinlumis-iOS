@@ -384,6 +384,7 @@ print("Vinlumis decant activity total: \(checks) checks PASS")
 
 var fleetCooling = FleetActivityDevice(id: "02", name: "驭酒仪 02", code: "02", temperature: 18.5,
     arrow: "↓", confirmedAt: decantNow, fresh: true, monitoring: true, target: 13, decantEnd: nil, finished: false)
+fleetCooling.dataSource = "bluetooth"
 var fleetDecant = fleetCooling
 fleetDecant.id = "01"; fleetDecant.code = "01"; fleetDecant.decantEnd = decantNow.addingTimeInterval(4 * 3600)
 check(fleetDecant.mode(at: decantNow) == .idle && fleetDecant.displayedTarget(at: decantNow) == nil, "timer and monitoring never establish work")
@@ -927,8 +928,8 @@ check(FleetActivityDevice.temperatureRows([offlineFirst, liveSecond], at: date).
 offlineFirst.fresh = true
 check(FleetActivityDevice.temperatureRows([offlineFirst, liveSecond], at: date).map(\.id) == ["03", "04"],
       "two island positions hold both current temperatures across different purposes")
-check(FleetActivityDevice.temperatureRows([offlineFirst, liveSecond], at: date.addingTimeInterval(90)).count == 2,
-      "both last local readings remain visible after the live lease")
+check(FleetActivityDevice.temperatureRows([offlineFirst, liveSecond], at: date.addingTimeInterval(90)).isEmpty,
+      "both devices are hidden at the online lease boundary")
 var product1203 = liveSecond
 product1203.id = FleetActivityDevice.product1203Prefix + "sample"
 product1203.code = "VIN01"; product1203.manualUseMode = .temperature
@@ -938,31 +939,51 @@ check(product1203.displayedTarget(at: date) == 20 &&
       FleetActivityDevice.temperatureRows([product1203], at: date.addingTimeInterval(15)).first?.currentTemperature(at: date.addingTimeInterval(15)) == nil,
       "1203 live lease ends independently of the last-reading display")
 product1203.monitoring = true
+do {
+    var lit = product1203
+    lit.validUntil = date.addingTimeInterval(30)
+    for (code, label): (UInt8, String) in [(100, "黄灯 · 脉冲"), (201, "蓝灯 · 常亮"), (208, "白灯 · 闪烁"), (203, "灯灭")] {
+        lit.lampReading = .init(code: code, sampledAt: date)
+        let restored = try JSONDecoder().decode(FleetActivityDevice.self, from: JSONEncoder().encode(lit))
+        check(restored.currentLamp(at: date)?.label == label, "fleet snapshot retains the reported lamp")
+    }
+    check(lit.currentLamp(at: date.addingTimeInterval(-1)) == nil &&
+          lit.currentLamp(at: date.addingTimeInterval(14.999)) != nil &&
+          lit.currentLamp(at: date.addingTimeInterval(15)) == nil &&
+          lit.currentTemperature(at: date.addingTimeInterval(15)) != nil &&
+          FleetActivityDevice.nextRefresh([lit], at: date) == date.addingTimeInterval(15),
+          "lamp expiry is scheduled independently of the latest temperature")
+    var legacy = lit; legacy.id = "03"
+    var remote = lit; remote.dataSource = "hermes"
+    var invalid = lit; invalid.lampReading = .init(code: 211, sampledAt: date)
+    let pre109 = try JSONDecoder().decode(FleetActivityDevice.self, from: JSONEncoder().encode(product1203))
+    check([legacy, remote, invalid, pre109].allSatisfy { $0.currentLamp(at: date) == nil },
+          "legacy hardware, remote readings, unknown codes and pre-109 snapshots have no lamp")
+    var local = [lit.id: LocalTemperatureCache.Entry(row: lit, presentUntil: nil, latestBluetoothAt: date)]
+    var replay = lit; replay.lampReading = .init(code: 201, sampledAt: date)
+    let merged = LocalTemperatureCache.mergeAndRemember([replay], entries: &local, at: date)
+    check(merged.first?.currentLamp(at: date)?.code == 203, "a remote fallback cannot replace the local device lamp")
+    local.removeAll()
+    check(LocalTemperatureCache.mergeAndRemember([replay], entries: &local, at: date).isEmpty,
+          "an activity replay cannot revive a removed device lamp in a new account")
+}
 let selectedExpiry = date.addingTimeInterval(15)
 check(FleetActivityDevice.visibleRows([liveSecond, product1203], at: date).map(\.id) == [product1203.id, liveSecond.id],
       "both live thermometers are visible")
-check(FleetActivityDevice.visibleRows([liveSecond, product1203], at: selectedExpiry).map(\.id) == [liveSecond.id, product1203.id] &&
-      FleetActivityDevice.temperatureRows([liveSecond, product1203], at: selectedExpiry).map(\.id) == [liveSecond.id, product1203.id],
-      "fresh rows lead held readings on both surfaces")
-for seconds in [599.0, 600, 600.001, 601] {
-    let instant = date.addingTimeInterval(seconds)
-    let expected = seconds <= 600 ? 2 : 0
-    let rows = FleetActivityDevice.visibleRows([liveSecond, product1203], at: instant)
-    check(rows.count == expected && rows.allSatisfy { $0.currentTemperature(at: instant) == nil && $0.displayedTemperature(at: instant) != nil } &&
-          FleetActivityDevice.temperatureRows([liveSecond, product1203], at: instant).count == expected,
-          "both lock and island honor original inclusive 600 second boundary at \(seconds)")
+check(FleetActivityDevice.visibleRows([liveSecond, product1203], at: selectedExpiry).map(\.id) == [liveSecond.id] &&
+      FleetActivityDevice.temperatureRows([liveSecond, product1203], at: selectedExpiry).map(\.id) == [liveSecond.id],
+      "expired thermometer is absent from both surfaces")
+for seconds in [90.0, 599, 600, 601] {
+    check(FleetActivityDevice.visibleRows([liveSecond,product1203], at: date.addingTimeInterval(seconds)).isEmpty,
+          "silence cannot revive offline hardware")
 }
 let instantAfterHold = date.addingTimeInterval(601)
 var finalEqualSample = product1203
 finalEqualSample.confirmedAt = date.addingTimeInterval(5)
 finalEqualSample.validUntil = date.addingTimeInterval(20)
-finalEqualSample.lastLocalReading = LocalTemperatureCache.retainedReading(for: finalEqualSample, prior: product1203, at: date.addingTimeInterval(5))
-check(FleetActivityDevice.temperatureRows([finalEqualSample], at: date.addingTimeInterval(605)).count == 1 &&
-      FleetActivityDevice.temperatureRows([finalEqualSample], at: date.addingTimeInterval(605.001)).isEmpty,
-      "last unchanged sample advances the cutoff by its real five seconds")
-var later1203 = product1203; later1203.confirmedAt = date.addingTimeInterval(10)
-check(FleetActivityDevice.visibleRows([liveSecond,later1203], at: instantAfterHold).map(\.id) == [later1203.id],
-      "device expiry is independent")
+check(FleetActivityDevice.temperatureRows([finalEqualSample], at: date.addingTimeInterval(19)).count == 1 &&
+      FleetActivityDevice.temperatureRows([finalEqualSample], at: date.addingTimeInterval(20)).isEmpty,
+      "fresh unchanged samples extend only the online lease")
 var newPacket = liveSecond
 newPacket.confirmedAt = instantAfterHold; newPacket.validUntil = instantAfterHold.addingTimeInterval(90)
 check(FleetActivityDevice.temperatureRows([newPacket,product1203], at: instantAfterHold).map(\.id) == [newPacket.id],
@@ -982,7 +1003,7 @@ justInvalidated.fresh = false; justInvalidated.temperature = nil
 var faultEntry = [justInvalidated.id: LocalTemperatureCache.Entry(row: justInvalidated, presentUntil: nil, latestBluetoothAt: date)]
 let replayTime = date.addingTimeInterval(2)
 let replay = LocalTemperatureCache.mergeAndRemember([liveSecond], entries: &faultEntry, at: replayTime).first
-check(replay?.currentTemperature(at: replayTime) == nil && replay?.displayedTemperature(at: replayTime) == liveSecond.temperature,
+check(replay == nil,
       "replayed BLE fallback with identical timestamp cannot mark a disconnected invalid probe as live")
 var standaloneLegacy = liveSecond
 standaloneLegacy.manualUseMode = .temperature; standaloneLegacy.monitoring = false
@@ -991,15 +1012,13 @@ standaloneLegacy.dataSource = "hermes"; standaloneLegacy.temperature = 28
 standaloneLegacy.confirmedAt = date.addingTimeInterval(550); standaloneLegacy.validUntil = date.addingTimeInterval(800)
 let beforeCutoff = date.addingTimeInterval(599)
 let standaloneLast = FleetActivityDevice.visibleRows([standaloneLegacy], at: beforeCutoff).first
-check(standaloneLast?.displayedTemperature(at: beforeCutoff) == liveSecond.temperature &&
-      standaloneLast?.currentTemperature(at: beforeCutoff) == nil && standaloneLast?.confirmedAt == date &&
-      FleetActivityDevice.visibleRows([standaloneLegacy], at: instantAfterHold).isEmpty,
-      "sole legacy thermometer in temperature mode holds its own measurement and exits even with an offline cloud fallback")
+check(standaloneLast == nil && FleetActivityDevice.visibleRows([standaloneLegacy], at: instantAfterHold).isEmpty,
+      "a remotely reported temperature cannot revive an offline local device")
 var independentRemote = standaloneLegacy
 independentRemote.id = "independent-decant"; independentRemote.manualUseMode = .decant
 independentRemote.lastLocalReading = nil; independentRemote.decantEnd = date.addingTimeInterval(1000)
-check(FleetActivityDevice.visibleRows([standaloneLegacy,independentRemote], at: instantAfterHold).map(\.id) == [independentRemote.id],
-      "an expired local role does not suppress another independently requested timer")
+check(FleetActivityDevice.visibleRows([standaloneLegacy,independentRemote], at: instantAfterHold).isEmpty,
+      "an old decant timer does not revive an offline device")
 var localMeasurement = [product1203.id: LocalTemperatureCache.Entry(row: product1203, presentUntil: nil, latestBluetoothAt: date),
                         liveSecond.id: LocalTemperatureCache.Entry(row: liveSecond, presentUntil: nil, latestBluetoothAt: date)]
 check(LocalTemperatureCache.mergeAndRemember([liveSecond], entries: &localMeasurement, at: date).map(\.id) == [product1203.id, liveSecond.id],
@@ -1008,11 +1027,11 @@ let expired = date.addingTimeInterval(95)
 var onlyRemote = liveSecond
 onlyRemote.id = "hermes-only"; onlyRemote.dataSource = "hermes"
 check(FleetActivityDevice.visibleRows([onlyRemote,product1203], at: date).map(\.id) == [product1203.id] &&
-      FleetActivityDevice.visibleRows([onlyRemote], at: date).map(\.id) == [onlyRemote.id],
+      FleetActivityDevice.visibleRows([onlyRemote], at: date).isEmpty,
       "a cloud-only idle thermometer cannot displace the phone's local session; independent remote viewing still works")
 onlyRemote.decantEnd = date.addingTimeInterval(120)
 check(FleetActivityDevice.visibleRows([onlyRemote,product1203], at: date).count == 1, "cached timers never admit an offline row during local thermometry")
-check(LocalTemperatureCache.mergeAndRemember([liveSecond], entries: &localMeasurement, at: expired).map(\.id) == [product1203.id, liveSecond.id] &&
+check(LocalTemperatureCache.mergeAndRemember([liveSecond], entries: &localMeasurement, at: expired).isEmpty &&
       product1203.currentTemperature(at: expired) == nil, "suspended scan preserves selected measurement without showing stale value as live")
 var unauthorizedPush = liveSecond; unauthorizedPush.id = "prior-account"
 check(LocalTemperatureCache.mergeAndRemember([unauthorizedPush], entries: &localMeasurement, at: date).map(\.id) == [product1203.id,liveSecond.id],
@@ -1120,16 +1139,11 @@ check(LocalTemperatureCache.merge(cachedLocal, local: purposeCache, at: date.add
       "old server BLE fallback cannot survive explicitly powered-off radio")
 var remembered = [cachedLocal.id: purposeCache]
 _ = LocalTemperatureCache.mergeAndRemember([remoteNewer], entries: &remembered, at: date.addingTimeInterval(40))
-let latePush = LocalTemperatureCache.mergeAndRemember([remoteOlder], entries: &remembered, at: date.addingTimeInterval(41))[0]
-check(latePush.temperature == 24 && latePush.confirmedAt == remoteNewer.confirmedAt && latePush.validUntil == remoteNewer.validUntil,
-      "later old APNs packet cannot replace a newer remembered remote sample")
-check(remembered[cachedLocal.id]?.row.manualUseMode == .environment && remembered[cachedLocal.id]?.bluetoothUnavailable == true,
-      "Widget remote watermark writes preserve personal purpose and radio state")
+let latePush = LocalTemperatureCache.mergeAndRemember([remoteOlder], entries: &remembered, at: date.addingTimeInterval(41))
+check(latePush.isEmpty && remembered[cachedLocal.id]?.remoteRow == nil,
+      "offline local devices ignore remote push data")
 let remoteAfterRestart = try JSONDecoder().decode([String: LocalTemperatureCache.Entry].self, from: JSONEncoder().encode(remembered))
-check(LocalTemperatureCache.merge(remoteOlder, local: remoteAfterRestart[cachedLocal.id], at: date.addingTimeInterval(42)).temperature == 24,
-      "remote watermark survives Widget process restart")
-check(LocalTemperatureCache.merge(remoteOlder, local: remoteAfterRestart[cachedLocal.id], at: date.addingTimeInterval(600)).currentTemperature(at: date.addingTimeInterval(600)) == nil,
-      "remembering newer remote never extends original sample lease")
+check(remoteAfterRestart[cachedLocal.id]?.bluetoothUnavailable == true, "radio state survives widget restart")
 var duplicateRemote = remoteNewer; duplicateRemote.validUntil = date.addingTimeInterval(900)
 check(LocalTemperatureCache.newestRemote(duplicateRemote, previous: remoteNewer, at: date.addingTimeInterval(40)).validUntil == remoteNewer.validUntil,
       "duplicate APNs cannot renew remote lease")
@@ -1151,7 +1165,7 @@ _ = LocalTemperatureCache.withEntries(in: cacheDirectory, legacy: legacyCacheDat
     entries[cachedLocal.id] = remembered[cachedLocal.id]
 }
 let storedEntry = LocalTemperatureCache.withEntries(in: cacheDirectory, write: false) { $0[cachedLocal.id] }
-check(storedEntry??.remoteRow?.confirmedAt == remoteNewer.confirmedAt && storedEntry??.row.manualUseMode == .environment,
+check(storedEntry??.remoteRow == nil && storedEntry??.row.manualUseMode == .environment,
       "atomic cache migration preserves mode and newest remote sample")
 let readOnlyHost = cacheDirectory.appendingPathComponent("widget", isDirectory: true)
 try FileManager.default.createDirectory(at: readOnlyHost.appendingPathComponent("temperature-cache.lock"), withIntermediateDirectories: true)

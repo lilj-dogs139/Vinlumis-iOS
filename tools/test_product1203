@@ -4,12 +4,12 @@ app_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$app_root"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-swiftc -module-cache-path "$work/cache" Sources/Core/Product1203Protocol.swift Tests/Product1203/ProtocolChecks.swift -o "$work/protocol"
+swiftc -module-cache-path "$work/cache" Sources/Shared/ProbeLamp.swift Sources/Core/Product1203Protocol.swift Tests/Product1203/ProtocolChecks.swift -o "$work/protocol"
 "$work/protocol"
-swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Core/Product1203Protocol.swift \
+swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Shared/ProbeLamp.swift Sources/Core/Product1203Protocol.swift \
   Sources/App/Product1203Client.swift Tests/Product1203/Transport.swift Tests/Product1203/ClientChecks.swift -o "$work/client"
 "$work/client"
-swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Core/Product1203Protocol.swift \
+swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Shared/ProbeLamp.swift Sources/Core/Product1203Protocol.swift \
   Sources/App/Product1203Client.swift Tests/Product1203/Transport.swift Tests/Product1203/BackgroundChecks.swift -o "$work/background"
 "$work/background"
 swiftc -module-cache-path "$work/cache" Sources/Shared/TemperatureActivityRecoveryPolicy.swift \
@@ -49,9 +49,9 @@ for tag, file, signature in (
     probe = probe.replace("    // " + tag, implementation)
 Path(sys.argv[1]).write_text(probe)
 PY
-swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Core/Product1203Protocol.swift \
+swiftc -module-cache-path "$work/cache" -D PRODUCT1203_TEST Sources/Shared/ProbeLamp.swift Sources/Core/Product1203Protocol.swift \
   Sources/App/Product1203Client.swift Tests/Product1203/Transport.swift "$work/AccountChecks.swift" -o "$work/account"
 "$work/account"
-swiftc -module-cache-path "$work/cache" Sources/App/Product1203MeasurementLog.swift \
+swiftc -module-cache-path "$work/cache" Sources/Shared/ProbeLamp.swift Sources/Core/Product1203Protocol.swift Sources/App/Product1203MeasurementLog.swift \
   Tests/Product1203/MeasurementChecks.swift -o "$work/measurement"
 "$work/measurement"

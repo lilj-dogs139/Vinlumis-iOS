@@ -41,6 +41,17 @@ struct FleetActivityDevice: Codable, Hashable, Identifiable {
         func isVisible(at now: Date) -> Bool { sampledAt <= now && now <= lastDisplay && temperature.isFinite }
     }
     var lastLocalReading: LocalReading? = nil
+    struct LampReading: Codable, Hashable {
+        let code: UInt8
+        let sampledAt: Date
+        var expiresAt: Date { sampledAt.addingTimeInterval(15) }
+    }
+    var lampReading: LampReading? = nil
+    func currentLamp(at now: Date) -> ProbeLamp? {
+        guard isProduct1203, dataSource == "bluetooth", currentTemperature(at: now) != nil,
+              let lampReading, lampReading.sampledAt <= now, now < lampReading.expiresAt else { return nil }
+        return ProbeLamp(reportedCode: lampReading.code)
+    }
     var localTemperaturePresentation: Bool? = nil
     var localReading: LocalReading? {
         guard dataSource == "bluetooth", fresh, let temperature, temperature.isFinite, let confirmedAt else {
@@ -50,11 +61,10 @@ struct FleetActivityDevice: Codable, Hashable, Identifiable {
         return LocalReading(temperature: temperature, sampledAt: confirmedAt)
     }
     func displayedTemperature(at now: Date) -> Double? {
-        if dataSource == "bluetooth", let sample = localReading {
-            return sample.isVisible(at: now) ? sample.temperature : nil
-        }
-        guard let at = confirmedAt, now <= at.addingTimeInterval(600) else { return nil }
-        return currentTemperature(at: now)
+        isOnline(at: now) ? temperature : nil
+    }
+    func isOnline(at now: Date) -> Bool {
+        dataSource == "bluetooth" && currentTemperature(at: now)?.isFinite == true
     }
     var isProduct1203: Bool { id.hasPrefix(Self.product1203Prefix) }
     var isEnvironmentReference: Bool { manualUseMode.map { $0 == .environment } ?? (comparisonRole == "ambient_reference") }
@@ -98,42 +108,12 @@ struct FleetActivityDevice: Codable, Hashable, Identifiable {
             decantTarget: decantTarget, validUntil: validUntil, gas: gas)
     }
     static func visibleRows(_ devices: [Self], at now: Date) -> [Self] {
-        let localSession = devices.contains { row in
-            row.localTemperaturePresentation == true || (row.isProduct1203 && row.monitoring) ||
-            (row.localReading?.isVisible(at: now) == true &&
-                (row.dataSource != "hermes" || row.useMode(at: now) == .temperature)) ||
-            (row.monitoring && row.manualUseMode == .temperature && row.localReading != nil)
-        }
-        return devices.compactMap { row -> Self? in
-            if localSession {
-                guard let sample = row.localReading, sample.isVisible(at: now) else { return nil }
-                var shown = row
-                shown.fresh = row.dataSource == "bluetooth" && row.confirmedAt == sample.sampledAt &&
-                    row.currentTemperature(at: now) != nil
-                shown.dataSource = "bluetooth"
-                shown.temperature = sample.temperature
-                shown.confirmedAt = sample.sampledAt
-                shown.lastLocalReading = sample
-                // Keep deadline-only reevaluations within this temperature
-                // presentation, even after its last eligible row expires.
-                shown.localTemperaturePresentation = true
-                return shown
-            }
-            if row.isProduct1203 { return nil }
-            // A device explicitly used as a local thermometer exits after its
-            // last sample, without blocking independent rows from other devices.
-            if row.manualUseMode == .temperature, row.lastLocalReading != nil { return nil }
-            let independent = row.decantEnd.map { $0 > now } == true ||
-                row.activity?.hasConfirmedObservation(at: now) == true || row.gas?.isFresh(at: now) == true
-            return row.displayedTemperature(at: now) != nil || independent ? row : nil
+        devices.filter { $0.isOnline(at: now) }.map { row in
+            var shown = row
+            shown.localTemperaturePresentation = true
+            return shown
         }.sorted {
-            let lhsLive = $0.currentTemperature(at: now) != nil
-            let rhsLive = $1.currentTemperature(at: now) != nil
-            if lhsLive != rhsLive { return lhsLive }
             if $0.isProduct1203 != $1.isProduct1203 { return $0.isProduct1203 }
-            let left = $0.decantEnd ?? .distantFuture
-            let right = $1.decantEnd ?? .distantFuture
-            if left != right { return left < right }
             if $0.code != $1.code { return $0.code < $1.code }
             return $0.id < $1.id
         }
@@ -145,13 +125,9 @@ struct FleetActivityDevice: Codable, Hashable, Identifiable {
     }
     static func refreshDates(_ devices: [Self], at now: Date) -> [Date] {
         devices.flatMap { row -> [Date] in
-            var dates = row.decantEnd.map { [$0] } ?? []
-            if row.fresh, let confirmed = row.confirmedAt { dates.append(row.validUntil ?? confirmed.addingTimeInterval(90)) }
-            if let sample = row.localReading { dates.append(sample.dismissal) }
-            else if let at = row.confirmedAt { dates.append(LocalReading(temperature: 0, sampledAt: at).dismissal) }
-            if let expiry = row.gas?.validUntil { dates.append(expiry) }
-            if let expiry = row.activity?.coolingUntil { dates.append(expiry) }
-            if let expiry = row.activity?.decantUntil { dates.append(expiry) }
+            guard row.isOnline(at: now), let at = row.confirmedAt else { return [] }
+            var dates = [row.validUntil ?? at.addingTimeInterval(90)]
+            if let lamp = row.lampReading, row.currentLamp(at: now) != nil { dates.append(lamp.expiresAt) }
             return dates
         }.filter { $0 > now }.sorted()
     }

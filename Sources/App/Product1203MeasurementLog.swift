@@ -32,6 +32,15 @@ final class Product1203MeasurementLog: ObservableObject {
     private var database: HistoryDatabase?
     private var maintenance: Timer?
     private var notify: (String, UUID, Int32?) -> Void
+    @Published private(set) var broadcastReminders: Set<UUID> = []
+    private struct ArrivalSample {
+        let tick: TimeInterval
+        let uptime: UInt32
+        let drink: UInt8
+        let target: Int32
+    }
+    private var observed: [UUID: ArrivalSample] = [:]
+    private var broadcastKey: String { "vinlumis.1203.broadcastReminders." + scope }
 
     init(directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
          defaults: UserDefaults = .standard,
@@ -57,32 +66,76 @@ final class Product1203MeasurementLog: ObservableObject {
         message = ""
         breakContinuity()
         scope = account.map { SHA256.hash(data: Data($0.utf8)).map { String(format: "%02x", $0) }.joined() } ?? "local"
+        observed.removeAll()
+        broadcastReminders = Set((defaults.stringArray(forKey: broadcastKey) ?? []).compactMap(UUID.init(uuidString:)))
     }
 
     func breakContinuity() { previous = nil; historyInterrupted = true }
 
     private func reminderKey(_ id: UUID) -> String { "vinlumis.1203.ready.\(scope).\(id)" }
     func remindersEnabled(for id: UUID) -> Bool { defaults.bool(forKey: reminderKey(id)) }
-    func setReminders(_ enabled: Bool, for id: UUID) {
+    func migrateBroadcastReminder(for id: UUID) {
+        guard !broadcastReminders.contains(id), remindersEnabled(for: id) else { return }
+        setReminders(true, for: id, broadcast: true)
+    }
+    func setReminders(_ enabled: Bool, for id: UUID, broadcast: Bool = false) {
         defaults.set(enabled, forKey: reminderKey(id))
+        if enabled && broadcast {
+            broadcastReminders.insert(id)
+            defaults.set(broadcastReminders.map(\.uuidString), forKey: broadcastKey)
+        } else if !enabled {
+            observed.removeValue(forKey: id)
+            if broadcastReminders.remove(id) != nil {
+                defaults.set(broadcastReminders.map(\.uuidString), forKey: broadcastKey)
+            }
+        }
         revision += 1
     }
 
-    func requestReminders(for id: UUID) {
+    func requestReminders(for id: UUID, broadcast: Bool = false, completion: @escaping () -> Void = {}) {
         let owner = scope
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { allowed, _ in
             DispatchQueue.main.async {
-                guard self.scope == owner, self.deviceID == id else { return }
-                self.setReminders(allowed, for: id)
+                guard self.scope == owner, broadcast || self.deviceID == id else { return }
+                self.setReminders(allowed, for: id, broadcast: broadcast)
                 self.message = allowed ? "" : "请在 iPhone 设置中允许 Vinlumis 发送通知"
+                completion()
             }
         }
+    }
+
+    func resetObservedArrival(_ id: UUID) { observed.removeValue(forKey: id) }
+    func resetObservedArrivals() { observed.removeAll() }
+
+    // Broadcast-only clients consume real lamp transitions without creating a measurement log.
+    func receivedBroadcastForReminder(id: UUID, name: String, tick: TimeInterval, uptime: UInt32,
+                                      drink: UInt8, target: Int32?, probesValid: Bool, interleavedLampFrame: Bool = false) {
+        guard broadcastReminders.contains(id), remindersEnabled(for: id),
+              let target, probesValid, drink <= 2 else { observed.removeValue(forKey: id); return }
+        let previous = observed[id]
+        if let previous, uptime < previous.uptime {
+            observed.removeValue(forKey: id)
+            return
+        }
+        if previous?.uptime == uptime {
+            // A settings write can invalidate readiness within the same sampling period.
+            if previous?.target != target || previous?.drink != drink { observed.removeValue(forKey: id) }
+            return
+        }
+        observed[id] = ArrivalSample(tick: tick, uptime: uptime, drink: drink, target: target)
+        guard let previous, uptime > previous.uptime, uptime - previous.uptime <= 15,
+              tick > previous.tick, tick - previous.tick <= 15,
+              tick - previous.tick >= (interleavedLampFrame ? 1.0 : 0.0),
+              abs((tick - previous.tick) - Double(uptime - previous.uptime)) <= (interleavedLampFrame ? 3.6 : 1.5),
+              previous.target == target, previous.drink == 0, drink == 1 else { return }
+        notify(name, id, target)
     }
 
     static func deliver(name: String, id: UUID, target: Int32?) {
         let content = UNMutableNotificationContent()
         content.title = name + " · 到温提醒"
-        content.body = "蓝灯常亮，酒温已进入适饮温区。"
+        content.body = target.map { "蓝灯常亮，酒温已进入目标 " + TemperatureRange.format($0) + "°C 的适饮温区。" }
+            ?? "蓝灯常亮，酒温已进入适饮温区。"
         content.userInfo = ["wineNotice": "ready"]
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(
@@ -162,7 +215,8 @@ final class Product1203MeasurementLog: ObservableObject {
     }
     private var needsUnorderedTrim = false
 
-    func accept(device: UUID, name: String, at: Date, uptime: UInt32, temperatures: [Int16?], targetMilli: Int32?, drink: UInt8) {
+    func accept(device: UUID, name: String, at: Date, uptime: UInt32, temperatures: [Int16?], targetMilli: Int32?, drink: UInt8,
+                requiresTarget: Bool = false) {
         guard temperatures.count == 3 else { return }
         if deviceID != device || database == nil { load(device) }
         if let previous, uptime == previous.uptime { return }
@@ -171,7 +225,7 @@ final class Product1203MeasurementLog: ObservableObject {
         let valid = temperatures[0] != nil && temperatures[1] != nil
         let arrived = continuous && valid && previous?.valid == true && previous?.drink == 0 && drink == 1 && previous?.target == targetMilli
         previous = (at, uptime, drink, targetMilli, valid)
-        if arrived && remindersEnabled(for: device) { notify(name, device, targetMilli) }
+        if arrived && (!requiresTarget || targetMilli != nil) && remindersEnabled(for: device) { notify(name, device, targetMilli) }
 
         guard let database else { return }
         let boundary = cutoff

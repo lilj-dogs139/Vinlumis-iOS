@@ -14,8 +14,40 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         var received: Date
         var sampleTick: TimeInterval
         var alias: String?
+        var publicCode: String?
+        var connectable: Bool?
+        var radioAvailable = true
         var verifiedOnThisPhone = false
         var targetMilli: Int32?
+        struct LampReading: Equatable {
+            let value: ProbeLamp
+            let date: Date
+        }
+        private(set) var lampReading: LampReading?
+        fileprivate var lampOffUptime: UInt32?
+        fileprivate var radioCandidate: (uptime: UInt32, tick: TimeInterval)?
+        mutating func radioTick(for uptime: UInt32, arrival: TimeInterval) -> TimeInterval? {
+            let advance = Int32(bitPattern: uptime &- sample.uptime)
+            let expected = sampleTick + Double(advance)
+            if advance >= 0 && (-5...15).contains(arrival - expected) {
+                radioCandidate = nil
+                return min(arrival, expected)
+            }
+            if advance < 0 && arrival - sampleTick <= 15 { return nil }
+            // Radio callbacks may be batched after sleep. Only a paced pair
+            // establishes a new device clock after a reboot or long gap.
+            guard radioCandidate?.uptime != uptime else { return nil }
+            let prior = radioCandidate
+            radioCandidate = (uptime, arrival)
+            guard let prior else { return nil }
+            let elapsed = arrival - prior.tick
+            let step = Int32(bitPattern: uptime &- prior.uptime)
+            guard step >= 2, step <= 15, elapsed >= 1, abs(elapsed - Double(step)) <= 3.6 else { return nil }
+            radioCandidate = nil
+            lampOffUptime = nil
+            setLamp(nil)
+            return arrival
+        }
         var isMeasuring = false
         var isKnownOnThisPhone = false
         var wineTemperature: Double? {
@@ -23,14 +55,33 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
             return (Double(p1) + Double(p2)) / 20
         }
         static func targetLabel(_ value: Int32?) -> String {
-            "目标：" + (value.map { TemperatureRange.format($0) + "°C" } ?? "—")
+            value.map { TemperatureRange.format($0) + "°C" } ?? "—"
         }
-        static func title(_ alias: String?, id: UUID) -> String {
-            alias.flatMap { $0.isEmpty ? nil : $0 } ?? "1203 · \(id.uuidString.prefix(4))"
+        static func title(_ alias: String?, publicCode: String? = nil, id: UUID) -> String {
+            if let alias, !alias.isEmpty, DeviceAlias.publicCode(alias) == nil { return alias }
+            return publicCode ?? alias.flatMap { $0.isEmpty ? nil : $0 } ?? "1203 · \(id.uuidString.prefix(4))"
         }
         var targetLabel: String { Self.targetLabel(targetMilli) }
-        var title: String { Self.title(alias, id: id) }
-        func isFresh(at now: Date) -> Bool { (0...15).contains(now.timeIntervalSince(received)) }
+        @discardableResult mutating func setLamp(_ value: ProbeLamp?) -> Bool {
+            if value != nil && sample.usesZoneLamp && lampOffUptime == sample.uptime { return false }
+            // The firmware expires or invalidates a conversion by advertising off
+            // with its original uptime. Late snapshots cannot revive it.
+            if sample.usesZoneLamp && value?.code == 203 { lampOffUptime = sample.uptime }
+            let next = value.map { LampReading(value: $0, date: received) }
+            guard next != lampReading else { return false }
+            lampReading = next
+            return true
+        }
+        func currentLamp(at date: Date) -> ProbeLamp? {
+            guard isFresh(at: date), let reading = lampReading,
+                  (0...15).contains(date.timeIntervalSince(reading.date)) else { return nil }
+            return reading.value
+        }
+        var title: String { Self.title(alias, publicCode: publicCode, id: id) }
+        func isFresh(at now: Date) -> Bool { radioAvailable && (0..<15).contains(now.timeIntervalSince(received)) }
+        func isDisplayable(at now: Date) -> Bool {
+            (0...Product1203Client.nearbyRetention).contains(now.timeIntervalSince(received))
+        }
     }
     struct Session: Identifiable, Equatable {
         let id = UUID()
@@ -49,12 +100,15 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     static let rangeID = CBUUID(string: Broadcast.rangeID)
     static let aliasID = CBUUID(string: DeviceAlias.characteristicID)
     static let temperatureID = CBUUID(string: Broadcast.temperatureID)
+    static let sampleTargetID = CBUUID(string: Broadcast.sampleTargetID)
+    static let sampleLampID = CBUUID(string: Broadcast.sampleLampID)
     static let nearbyCapacity = 32
-    static let nearbyRetention: TimeInterval = 120
+    static let nearbyRetention: TimeInterval = 600
     @Published private(set) var rows: [Row] = []
     @Published private(set) var knownProbeIDs: [UUID] = []
     @Published private(set) var measuringID: UUID?
     let measurementLog = Product1203MeasurementLog()
+    var onNearbyMeasurementChanged: (() -> Void)?
     var onMeasurementChanged: ((_ startIfNeeded: Bool) -> Void)?
     var onBluetoothTemperature: ((Date) -> Void)?
     @Published private(set) var session: Session?
@@ -72,6 +126,10 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     private var aliasField: CBCharacteristic?
     private var accessField: CBCharacteristic?
     private var temperatureField: CBCharacteristic?
+    private var sampleTargetField: CBCharacteristic?
+    private var sampleTargetReadAt: TimeInterval?
+    private var sampleLampField: CBCharacteristic?
+    private var sampleLampReadAt: TimeInterval?
     private var streamAccess: CBCharacteristic?
     private var lastNotificationUptime: UInt32?
     private var clockConfirmedOnLink = false
@@ -100,10 +158,12 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     private var scope: String { targetAccount.map { "user." + $0 } ?? "local" }
     private var targetKey: String { "vinlumis.1203.targets." + scope }
     private var aliasKey: String { "vinlumis.1203.aliases." + scope }
+    private var publicCodesKey: String { "vinlumis.1203.publicCodes." + scope }
     private var measuringKey: String { "vinlumis.1203.measuring." + scope }
     private var knownKey: String { "vinlumis.1203.known." + scope }
     private var targets: [String: Int] = [:]
     private var aliases: [String: String] = [:]
+    private var publicCodes: [String: String] = [:]
 
     init(account: String? = nil, defaults: UserDefaults = .standard, tick: (() -> TimeInterval)? = nil) {
         self.defaults = defaults
@@ -112,7 +172,7 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         super.init()
         restoreAccountState()
         guestCandidate = eligibleGuestSelection
-        if measuringID != nil { makeCentral() }
+        if measuringID != nil || !measurementLog.broadcastReminders.isEmpty { makeCentral() }
     }
 
     private func restoreAccountState() {
@@ -126,20 +186,72 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         known.formUnion(aliases.keys.compactMap(UUID.init(uuidString:)))
         if let measuringID { known.insert(measuringID) }
         knownProbeIDs = known.sorted { $0.uuidString < $1.uuidString }
+        if measuringID == nil, defaults.bool(forKey: measuringKey + ".stopped"),
+           let id = knownProbeIDs.first(where: { targets[$0.uuidString] != nil || aliases[$0.uuidString] != nil }) {
+            measuringID = id
+            defaults.set(id.uuidString, forKey: measuringKey)
+            defaults.set(id.uuidString, forKey: measuringKey + ".stream")
+            defaults.removeObject(forKey: measuringKey + ".stopped")
+        }
+        let cached = defaults.dictionary(forKey: publicCodesKey) as? [String: String] ?? [:]
+        publicCodes = Dictionary(uniqueKeysWithValues: knownProbeIDs.lazy.compactMap { id -> (String, String)? in
+            guard let code = DeviceAlias.publicCode(cached[id.uuidString]) else { return nil }
+            return (id.uuidString, code)
+        }.prefix(Self.nearbyCapacity))
         if knownProbeIDs.map(\.uuidString) != saved { defaults.set(knownProbeIDs.map(\.uuidString), forKey: knownKey) }
         measurementLog.switchAccount(targetAccount)
     }
 
-    func knownTitle(_ id: UUID) -> String { Row.title(aliases[id.uuidString], id: id) }
+    func knownTitle(_ id: UUID) -> String {
+        rows.first { $0.id == id }?.title ?? Row.title(aliases[id.uuidString], publicCode: publicCodes[id.uuidString], id: id)
+    }
+    func homeProbeIDs(at now: Date) -> [UUID] {
+        let known = Set(knownProbeIDs)
+        return rows.filter {
+            (known.contains($0.id) || $0.publicCode != nil) && $0.isFresh(at: now)
+                && $0.sample.temperatures.contains(where: { $0 != nil })
+        }.map(\.id)
+    }
     func knownTargetLabel(_ id: UUID) -> String {
-        Row.targetLabel(targets[id.uuidString].flatMap(Int32.init(exactly:)))
+        if let row = rows.first(where: { $0.id == id }) { return row.targetLabel }
+        return Row.targetLabel(targets[id.uuidString].flatMap(Int32.init(exactly:)))
+    }
+
+    func hasMeasurementLink(_ id: UUID) -> Bool {
+        active?.identifier == id && active?.state == .connected && temperatureField?.isNotifying == true
+    }
+
+    func setArrivalReminder(_ enabled: Bool, for id: UUID) {
+        if enabled {
+            let broadcast = rows.first(where: { $0.id == id })?.sample.supportsBroadcastTarget == true
+            measurementLog.requestReminders(for: id, broadcast: broadcast) { [weak self] in self?.updateScan() }
+        } else {
+            measurementLog.setReminders(false, for: id)
+            updateScan()
+        }
     }
 
     private func rememberProbe(_ id: UUID) {
         guard !knownProbeIDs.contains(id) else { return }
         knownProbeIDs.append(id)
         defaults.set(knownProbeIDs.map(\.uuidString), forKey: knownKey)
-        if let i = rows.firstIndex(where: { $0.id == id }) { rows[i].isKnownOnThisPhone = true }
+        if let i = rows.firstIndex(where: { $0.id == id }) {
+            rows[i].isKnownOnThisPhone = true
+            rememberPublicCode(rows[i].publicCode, for: id)
+        }
+    }
+
+    private func rememberPublicCode(_ code: String?, for id: UUID) {
+        if let i = rows.firstIndex(where: { $0.id == id }), rows[i].publicCode != code {
+            rows[i].publicCode = code
+            if id != measuringID { onNearbyMeasurementChanged?() }
+        }
+        let key = id.uuidString
+        guard knownProbeIDs.contains(id), publicCodes[key] != code else { return }
+        if code != nil, publicCodes[key] == nil, publicCodes.count >= Self.nearbyCapacity,
+           let evicted = publicCodes.keys.min() { publicCodes.removeValue(forKey: evicted) }
+        publicCodes[key] = code
+        defaults.set(publicCodes, forKey: publicCodesKey)
     }
 
     // Build 94 could start this phone's measurement as a guest during a
@@ -164,7 +276,7 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     private var measurementLinkInterrupted = false
     var activityMeasurement: ActivityMeasurement? {
         if let id = measuringID {
-            return .init(id: id, name: knownTitle(id), sample: rows.first { $0.id == id },
+            return .init(id: id, name: knownTitle(id), sample: rows.first { $0.id == id && $0.radioAvailable },
                          lastValid: lastValidMeasurement?.id == id ? lastValidMeasurement : nil,
                          linkInterrupted: measurementLinkInterrupted)
         }
@@ -195,6 +307,7 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         // When the pairing window is closed, access=1 proves this phone is
         // already bonded. This background read cannot open pairing or write.
         guard measuringID == row.id, row.sample.hasBonds, !row.sample.pairingOpen, session == nil,
+              row.connectable != false || active?.state == .connected && active?.identifier == row.id,
               defaults.string(forKey: measuringKey + ".metadata") == row.id.uuidString,
               Date() >= nextMetadataAttempt else { return }
         nextMetadataAttempt = Date().addingTimeInterval(60)
@@ -207,6 +320,7 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         lastValidMeasurement = nil
         if let previous = rows.firstIndex(where: { $0.isMeasuring }) { rows[previous].isMeasuring = false }
         rememberProbe(id)
+        measurementLog.resetObservedArrival(id)
         guestCandidate = nil
         defaults.removeObject(forKey: measuringKey + ".stopped")
         if targetAccount == nil { defaults.removeObject(forKey: Self.guestSelection + ".destination") }
@@ -247,7 +361,8 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         measurementLinkInterrupted = false
         if row.wineTemperature != nil { lastValidMeasurement = row }
         measurementLog.accept(device: row.id, name: row.title, at: row.received, uptime: row.sample.uptime,
-            temperatures: row.sample.temperatures, targetMilli: row.targetMilli, drink: row.sample.drink)
+            temperatures: row.sample.temperatures, targetMilli: row.sample.supportsBroadcastTarget ? nil : row.targetMilli, drink: row.sample.drink,
+            requiresTarget: row.sample.supportsBroadcastTarget)
         let mean = row.wineTemperature.map { String(format: "%.2f", $0) } ?? "missing"
         log("measurement foreground=\(foreground) uptime=\(row.sample.uptime) wine=\(mean)")
         onMeasurementChanged?(startIfNeeded)
@@ -255,7 +370,9 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     private func interruptMeasurement(_ id: UUID) {
         guard id == measuringID else { return }
         measurementLog.breakContinuity()
+        measurementLog.resetObservedArrival(id)
         measurementLinkInterrupted = true
+        if let i = rows.firstIndex(where: { $0.id == id }) { rows[i].radioAvailable = false }
         onMeasurementChanged?(false)
     }
 
@@ -299,7 +416,7 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     }
     private func updateScan() {
         guard let central, central.state == .poweredOn else { return }
-        let shouldScan = foreground || measuringID != nil || guestCandidate != nil
+        let shouldScan = foreground || measuringID != nil || guestCandidate != nil || !measurementLog.broadcastReminders.isEmpty
         if shouldScan && !central.isScanning {
             central.scanForPeripherals(withServices: [Self.serviceID],
                                        options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
@@ -310,23 +427,55 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         if central.state == .poweredOn { scanIssue = nil; updateScan(); syncMeasurementLink(); return }
         scanIssue = central.state == .unauthorized ? "请在系统设置允许蓝牙访问" : "蓝牙暂不可用"
         measurementLog.breakContinuity()
+        measurementLog.resetObservedArrivals()
         retiring = nil
         if session != nil { fail("蓝牙暂不可用，恢复后请重新连接") }
         else { clearLink() }
         resetStreamRetry()
         devices.removeAll()
-        rows.removeAll()
-        if measuringID != nil { onMeasurementChanged?(false) }
+        for i in rows.indices {
+            rows[i].radioAvailable = false
+            rows[i].setLamp(nil)
+            rows[i].verifiedOnThisPhone = false
+        }
+        onMeasurementChanged?(false)
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard central === self.central, foreground || p.identifier == measuringID || p.identifier == guestCandidate,
-              let data = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
-              let sample = Broadcast(data) else { return }
+        guard central === self.central, foreground || p.identifier == measuringID || p.identifier == guestCandidate ||
+                measurementLog.broadcastReminders.contains(p.identifier) else { return }
+        let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        guard let data = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data else {
+            // A separate scan response may deliver the local name after the
+            // payload. It cannot create a row or extend a reading's lifetime.
+            if let localName, let index = rows.firstIndex(where: { $0.id == p.identifier && $0.isFresh(at: Date()) }),
+               devices[p.identifier]?.peripheral === p {
+                rememberPublicCode(DeviceAlias.publicCode(localName), for: rows[index].id)
+            }
+            return
+        }
+        guard let sample = Broadcast(data) else { return }
+        // The target-bearing layouts share a sample counter. Only V3 also carries the lamp.
+        if sample.supportsBroadcastTarget && !sample.carriesTarget { return }
+        if sample.carriesTarget { measurementLog.migrateBroadcastReminder(for: p.identifier) }
         // A queued advertisement from before connection must never replace a
         // newer connected sample or refresh the clock after the CCC is live.
-        if active === p && temperatureField?.isNotifying == true { return }
-        accept(sample, from: p, isNotification: false)
+        if active === p && temperatureField?.isNotifying == true {
+            if let localName { rememberPublicCode(DeviceAlias.publicCode(localName), for: p.identifier) }
+            if sample.carriesTarget, let i = rows.firstIndex(where: { $0.id == p.identifier }),
+               sample.uptime == rows[i].sample.uptime {
+                if sample.usesZoneLamp, rows[i].sample.firmware == sample.firmware,
+                   rows[i].lampOffUptime == sample.uptime, sample.lamp?.code != 203 { return }
+                guard rows[i].sample.firmware == sample.firmware else { return }
+                let changedTarget = rows[i].targetMilli != sample.broadcastTarget
+                if changedTarget { rows[i].targetMilli = sample.broadcastTarget }
+                let changedLamp = sample.carriesLamp && rows[i].sample.uptime == sample.uptime && rows[i].setLamp(sample.lamp)
+                if (changedTarget || changedLamp) && measuringID == p.identifier { onMeasurementChanged?(false) }
+            }
+            return
+        }
+        let connectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
+        accept(sample, from: p, isNotification: false, localName: localName, connectable: connectable)
         syncMeasurementLink()
     }
     // Across suspension the firmware keeps sampling. Map advancing firmware
@@ -359,12 +508,40 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         measurementLog.breakContinuity()
         return now
     }
-    private func accept(_ sample: Broadcast, from p: CBPeripheral, isNotification: Bool) {
+    private func accept(_ sample: Broadcast, from p: CBPeripheral, isNotification: Bool,
+                        localName: String? = nil, connectable: Bool? = nil) {
         let id = p.identifier
         let now = Date()
         let arrival = tick()
         let index = rows.firstIndex(where: { $0.id == id })
         let changedFirmware = index.map { rows[$0].sample.firmware != sample.firmware } ?? false
+        let sameSample = index.map { rows[$0].sample.uptime == sample.uptime && !changedFirmware } ?? false
+        let oldLamp = index.flatMap { rows[$0].lampReading }
+        let oldTarget = index.flatMap { rows[$0].targetMilli }
+        let previous = index.map { rows[$0] }
+        let oldDate = previous?.received
+        defer {
+            // V3 can arrive after V2 with the same probe conversion. Repaint
+            // the activity without recording or extending the temperature.
+            if sameSample, id == measuringID, let row = rows.first(where: { $0.id == id }),
+               oldLamp != row.lampReading || oldTarget != row.targetMilli { onMeasurementChanged?(false) }
+            if id != measuringID, let row = rows.first(where: { $0.id == id }),
+               row.publicCode != nil || row.isKnownOnThisPhone,
+               oldDate != row.received || oldLamp != row.lampReading || oldTarget != row.targetMilli {
+                onNearbyMeasurementChanged?()
+                // Reuse the selected instrument's recovery proof only after a real
+                // advancing conversion. Two advertising layouts can share one
+                // conversion, and queued callbacks may arrive together after sleep.
+                if !isNotification, !changedFirmware, let previous, row.sample.uptime == sample.uptime,
+                   row.wineTemperature != nil, row.isFresh(at: now), measurementLog.broadcastReminders.contains(id) {
+                    let advance = Int32(bitPattern: sample.uptime &- previous.sample.uptime)
+                    let elapsed = arrival - previous.sampleTick
+                    if (1...15).contains(advance), (1...15).contains(elapsed), abs(elapsed - Double(advance)) <= 3.6 {
+                        onBluetoothTemperature?(row.received)
+                    }
+                }
+            }
+        }
         var sampleTick = arrival
         if isNotification {
             guard let time = mappedSampleTick(sample.uptime, after: index.map { rows[$0] }, receivedAt: arrival),
@@ -379,8 +556,11 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
             // advertisement also establishes the capabilities of the new image.
             clockCandidate = nil; clockConfirmedOnLink = false
             measurementLog.breakContinuity()
-        } else if let index, id == measuringID, sample.supportsTemperatureNotifications {
+        } else if let index, id == measuringID, sample.supportsTemperatureNotifications, !sample.supportsLamp {
             guard let time = mappedSampleTick(sample.uptime, after: rows[index], receivedAt: arrival) else { return }
+            sampleTick = time
+        } else if let index, sample.supportsLamp, !changedFirmware {
+            guard let time = rows[index].radioTick(for: sample.uptime, arrival: arrival) else { return }
             sampleTick = time
         }
         if id == measuringID, !sample.supportsTemperatureNotifications,
@@ -388,18 +568,31 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
             defaults.removeObject(forKey: measuringKey + ".stream")
         }
         let sampledAt = now.addingTimeInterval(sampleTick - arrival)
-        if devices[id] == nil && pending[id] == nil {
-            // Uncertain writes keep their slots across radio power cycles.
-            if devices.count + pending.count >= Self.nearbyCapacity {
-                expireNearby(at: now)
-                guard Set(devices.keys).union(pending.keys).count < Self.nearbyCapacity else { return }
-            }
+        if let index, !changedFirmware, sample.usesZoneLamp, rows[index].lampOffUptime == sample.uptime,
+           sample.lamp?.code != 203 { return }
+        if index == nil && pending[id] == nil && rows.count + pending.count >= Self.nearbyCapacity {
+            // Uncertain writes and recently seen devices keep bounded slots across radio power cycles.
+            expireNearby(at: now)
+            guard Set(rows.map(\.id)).union(pending.keys).count < Self.nearbyCapacity else { return }
         }
         devices[id] = (p, now)
+        let publicCode = DeviceAlias.publicCode(localName)
+        if localName != nil { rememberPublicCode(publicCode, for: id) }
         if !sample.hasBonds, targets[id.uuidString] != nil { rememberTarget(nil, for: id) }
         if !sample.hasBonds, aliases[id.uuidString] != nil { rememberAlias(nil, for: id) }
         var previousUptime: UInt32?
         if let index {
+            if changedFirmware || sample.uptime < rows[index].sample.uptime { rows[index].lampOffUptime = nil }
+            if changedFirmware || sample.uptime < rows[index].sample.uptime ||
+                (!isNotification && sample.carriesTarget && sample.broadcastTarget != rows[index].targetMilli) ||
+                (!sample.carriesLamp && rows[index].lampReading?.value.conflicts(with: sample) == true) {
+                rows[index].setLamp(nil)
+            }
+            if sample.carriesTarget || !sample.hasBonds || changedFirmware || sample.uptime < rows[index].sample.uptime {
+                rows[index].targetMilli = sample.broadcastTarget
+            }
+            if !rows[index].radioAvailable, !sameSample { rows[index].radioAvailable = true }
+            if let connectable, rows[index].connectable != connectable { rows[index].connectable = connectable }
             previousUptime = rows[index].sample.uptime
             if rows[index].verifiedOnThisPhone && !sample.hasBonds {
                 rows[index].verifiedOnThisPhone = false
@@ -414,8 +607,17 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         } else {
             let target = targets[id.uuidString].flatMap { Int32(exactly: $0) }
             rows.append(Row(id: id, sample: sample, received: sampledAt, sampleTick: sampleTick, alias: aliases[id.uuidString],
-                            targetMilli: target, isMeasuring: measuringID == id,
+                            publicCode: publicCode ?? publicCodes[id.uuidString], connectable: connectable,
+                            targetMilli: sample.carriesTarget ? sample.broadcastTarget : target, isMeasuring: measuringID == id,
                             isKnownOnThisPhone: knownProbeIDs.contains(id)))
+        }
+        if sample.carriesLamp, let i = rows.firstIndex(where: { $0.id == id }) { rows[i].setLamp(sample.lamp) }
+        if !isNotification, sample.carriesTarget, (sample.drink <= 2 || sample.usesZoneLamp),
+           measurementLog.broadcastReminders.contains(id),
+           let row = rows.first(where: { $0.id == id && $0.isFresh(at: now) }) {
+            measurementLog.receivedBroadcastForReminder(id: id, name: row.title, tick: arrival,
+                uptime: sample.uptime, drink: sample.drink, target: sample.broadcastTarget,
+                probesValid: row.wineTemperature != nil, interleavedLampFrame: sample.supportsLamp)
         }
         if guestVerified, id == guestCandidate, sample.hasBonds, let row = rows.first(where: { $0.id == id && $0.isFresh(at: now) }) {
             resumeGuestMeasurement(row)
@@ -432,9 +634,10 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
         }
     }
     func expireNearby(at now: Date) {
-        let expired = devices.compactMap { id, entry -> UUID? in
+        let expired = rows.compactMap { row -> UUID? in
+            let id = row.id
             guard id != session?.device, id != measuringID, pending[id] == nil,
-                  now.timeIntervalSince(entry.lastSeen) > Self.nearbyRetention else { return nil }
+                  now.timeIntervalSince(devices[id]?.lastSeen ?? row.received) > Self.nearbyRetention else { return nil }
             return id
         }
         guard !expired.isEmpty else { return }
@@ -447,7 +650,11 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     private var streamDevice: UUID? {
         guard let id = measuringID else { return nil }
         if let row = rows.first(where: { $0.id == id }) {
+            if row.sample.supportsBroadcastTarget && !row.verifiedOnThisPhone &&
+                defaults.string(forKey: measuringKey + ".stream") != id.uuidString { return nil }
             let subscribed = active?.identifier == id && temperatureField?.isNotifying == true
+            if row.connectable == false && !(active?.identifier == id && active?.state == .connected) &&
+                defaults.string(forKey: measuringKey + ".stream") != id.uuidString { return nil }
             guard row.sample.supportsTemperatureNotifications, row.sample.hasBonds,
                   !row.sample.pairingOpen || row.verifiedOnThisPhone || subscribed else { return nil }
             return id
@@ -600,6 +807,8 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     private func clearStreamFields() {
         streamDeadline?.cancel(); streamDeadline = nil
         temperatureField = nil; streamAccess = nil; lastNotificationUptime = nil
+        sampleTargetField = nil; sampleTargetReadAt = nil
+        sampleLampField = nil; sampleLampReadAt = nil
         clockCandidate = nil; clockConfirmedOnLink = false
     }
     private func clearLink() {
@@ -676,17 +885,19 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         if active === p, !settingsOwnLink, streamDevice == p.identifier {
             guard error == nil, let service = p.services?.first(where: { $0.uuid == Self.serviceID }) else { deferStream(p); return }
-            p.discoverCharacteristics([Self.accessID, Self.temperatureID], for: service)
+            p.discoverCharacteristics([Self.accessID, Self.temperatureID, Self.sampleTargetID, Self.sampleLampID], for: service)
             return
         }
         guard owns(p), phase == .discovering else { return }
         guard error == nil, let service = p.services?.first(where: { $0.uuid == Self.serviceID })
         else { fail("未找到 1203 设置服务"); return }
-        p.discoverCharacteristics([Self.accessID, Self.rangeID, Self.aliasID, Self.temperatureID], for: service)
+        p.discoverCharacteristics([Self.accessID, Self.rangeID, Self.aliasID, Self.temperatureID, Self.sampleTargetID, Self.sampleLampID], for: service)
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard active === p, service.uuid == Self.serviceID else { return }
         let fields = service.characteristics ?? []
+        sampleTargetField = fields.first { $0.uuid == Self.sampleTargetID && $0.properties.contains(.read) }
+        sampleLampField = fields.first { $0.uuid == Self.sampleLampID && $0.properties.contains(.read) }
         if !settingsOwnLink, streamDevice == p.identifier {
             guard error == nil, let field = fields.first(where: { $0.uuid == Self.temperatureID && $0.properties.contains(.notify) }),
                   let access = fields.first(where: { $0.uuid == Self.accessID && $0.properties.contains(.read) }) else { deferStream(p); return }
@@ -732,6 +943,35 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard active === p else { return }
+        if c === sampleLampField {
+            guard sampleLampReadAt != nil else { return }
+            sampleLampReadAt = nil
+            guard error == nil, measuringID == p.identifier,
+                  let i = rows.firstIndex(where: { $0.id == p.identifier }),
+                  let value = Broadcast.lampSnapshot(c.value, palette: rows[i].sample.lampPalette),
+                  rows[i].sample.supportsLamp, value.uptime == rows[i].sample.uptime,
+                  value.uptime == lastNotificationUptime, tick() - rows[i].sampleTick <= 15 else { return }
+            if rows[i].setLamp(value.lamp) { onMeasurementChanged?(false) }
+            return
+        }
+        if c === sampleTargetField {
+            guard sampleTargetReadAt != nil else { return }
+            sampleTargetReadAt = nil
+            guard measuringID == p.identifier, let i = rows.firstIndex(where: { $0.id == p.identifier }),
+                  rows[i].lampOffUptime != rows[i].sample.uptime,
+                  rows[i].sample.uptime == lastNotificationUptime, tick() - rows[i].sampleTick <= 15 else { return }
+            guard error == nil, let snapshot = Broadcast.targetSnapshot(in: c.value, uptime: rows[i].sample.uptime) else { return }
+            let value = snapshot.value
+            if rows[i].targetMilli != value {
+                rows[i].targetMilli = value
+                onMeasurementChanged?(false)
+            }
+            let row = rows[i]
+            measurementLog.migrateBroadcastReminder(for: row.id)
+            measurementLog.receivedBroadcastForReminder(id: row.id, name: row.title, tick: row.sampleTick,
+                uptime: row.sample.uptime, drink: row.sample.drink, target: value, probesValid: row.wineTemperature != nil)
+            return
+        }
         if c === temperatureField {
             guard measuringID == p.identifier, c.isNotifying, error == nil, let data = c.value,
                   let frame = Broadcast(notification: data, lastReset: rows.first(where: { $0.id == p.identifier })?.sample.reset ?? 0),
@@ -741,6 +981,16 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
             if let last = lastNotificationUptime, Int32(bitPattern: frame.uptime &- last) <= 0 { return }
             lastNotificationUptime = frame.uptime
             accept(frame, from: p, isNotification: true)
+            if frame.supportsBroadcastTarget, let field = sampleTargetField,
+               sampleTargetReadAt.map({ tick() - $0 >= 15 }) ?? true {
+                sampleTargetReadAt = tick()
+                p.readValue(for: field)
+            }
+            if frame.supportsLamp, let field = sampleLampField,
+               sampleLampReadAt.map({ tick() - $0 >= 15 }) ?? true {
+                sampleLampReadAt = tick()
+                p.readValue(for: field)
+            }
             return
         }
         if c === streamAccess, !settingsOwnLink {
@@ -788,7 +1038,8 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
             rememberTarget(value.storedTarget, for: p.identifier)
             if measuringID == p.identifier { onMeasurementChanged?(false) }
             if let i = rows.firstIndex(where: { $0.id == p.identifier }) { rows[i].verifiedOnThisPhone = true }
-            if streamDevice == p.identifier, let temperatureField, !temperatureField.isNotifying {
+            if measuringID == nil { startMeasuring(p.identifier) }
+            else if streamDevice == p.identifier, let temperatureField, !temperatureField.isNotifying {
                 p.setNotifyValue(true, for: temperatureField)
             }
             log("range read lower_mC=\(value.lower) upper_mC=\(value.upper)")
@@ -800,6 +1051,7 @@ final class Product1203Client: NSObject, ObservableObject, CBCentralManagerDeleg
             if error == nil, let data = c.value, let actual = DeviceAlias.decode(data) {
                 alias = actual
                 rememberAlias(actual, for: p.identifier)
+                if verifying { rememberPublicCode(DeviceAlias.publicCode(actual), for: p.identifier) }
                 if measuringID == p.identifier { defaults.removeObject(forKey: measuringKey + ".metadata") }
                 if measuringID == p.identifier { onMeasurementChanged?(false) }
                 reconcile(c, actual: data, id: p.identifier)

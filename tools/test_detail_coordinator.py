@@ -84,11 +84,12 @@ check(disconnected.saved == 0 && !disconnected.detailModeError.isEmpty, "disconn
 check(disconnected.presentationUseMode == nil && !disconnected.canStartWineObservation, "unknown physical mode cannot pretend successful page selection")
 let passive = Model(); passive.bluetooth.modeState = state(1, 1); passive.reconcileDetailMode()
 check(passive.saved == 0 && passive.manualUseMode == .temperature, "passive reads do not overwrite saved choices")
-let active = Model(); active.observingWine = true; active.setUseMode(.temperature)
-check(active.ended == 0 && active.bluetooth.requests.isEmpty, "mode selection alone cannot end a wine record")
-check(active.pendingDetailMode == nil, "active observation remains intact before explicit end approval")
-active.setUseMode(.environment)
-check(active.ended == 0 && active.bluetooth.requests.isEmpty, "advanced mode respects same end rule")
+let archived = Model(); archived.observingWine = true
+archived.setUseMode(.temperature)
+check(archived.bluetooth.requests == [.temperature] && archived.ended == 0 && archived.observingWine,
+      "legacy wine record does not block temperature or get closed")
+check(archived.pendingDetailMode == .temperature && archived.saved == 0, "temperature mode awaits hardware acknowledgement")
+let active = Model(); active.observingWine = true
 let approved = active.observationIdentity!
 active.endWineObservation(approved: .init(recordID: "one", revision: 1, owner: "a"), thenSwitchTo: .temperature)
 check(active.ended == 0 && active.bluetooth.requests.isEmpty, "stale record revision rejected")
@@ -119,7 +120,7 @@ print("Actual detail coordinator: \(checks) checks PASS")
 directory = root/'build/tests/detail-coordinator'
 directory.mkdir(parents=True, exist_ok=True)
 (directory/'main.swift').write_text(test)
-files = ['Sources/Shared/FleetActivityDevice.swift', 'Sources/Shared/GasTrend.swift',
+files = ['Sources/Shared/ProbeLamp.swift', 'Sources/Shared/FleetActivityDevice.swift', 'Sources/Shared/GasTrend.swift',
          'Sources/Shared/SensorActivity.swift', 'Sources/Shared/DecantActivityDevice.swift',
          'Sources/Core/DeviceModeProtocol.swift', 'Sources/Core/DeviceDetailPolicy.swift']
 subprocess.run(['swiftc', '-module-cache-path', str(root/'build/ModuleCache'),

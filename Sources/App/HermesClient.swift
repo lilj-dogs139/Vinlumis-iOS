@@ -614,7 +614,7 @@ final class HermesClient: ObservableObject {
                 acceptAccount(reply.user_id)
                 signInPending = false; signInChallenge = nil; authenticated = true; signInStatus = "已登录 Aivo"
                 log.record("hermes_login_completed", ["flow": "same_phone", "persisted": true])
-                await poll(preferences)
+                await refreshAccount()
             } else if ["expired", "rejected"].contains(reply.status) {
                 signInPending = false; signInStatus = "登录申请已结束，请重新发起。"
             }
@@ -641,47 +641,19 @@ final class HermesClient: ObservableObject {
         default: return "登录服务暂不可用，请稍后重试。"
         }
     }
-    @MainActor func poll(_ devices: [HermesDevicePreference]) async {
-        preferences = devices
+    @MainActor func refreshAccount() async {
         guard !polling else { return }
         polling = true
         let generation = sessionGeneration
         defer { polling = false }
-        struct Body: Encodable { var devices: [HermesDevicePreference]; var installationID: String }
         do {
-            if devices.isEmpty {
-                // Observers can sign in and restore their account without owning a device.
-                let account = try await fetchAccountID()
-                guard generation == sessionGeneration else { return }
-                acceptAccount(account)
-                status = "已登录 · 可查看共享观察"
-                return
-            }
-            let data = try await request("api/mobile/snapshot", payload: encode(Body(devices: devices, installationID: installationID)))
+            let account = try await fetchAccountID()
             guard generation == sessionGeneration else { return }
-            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .secondsSince1970
-            var snapshot = try decoder.decode(HermesSnapshot.self, from: data)
-            if let account = snapshot.userID {
-                acceptAccount(account)
-            } else {
-                let account = try await fetchAccountID()
-                guard generation == sessionGeneration else { return }
-                snapshot.userID = account
-                acceptAccount(account)
-            }
-            pushConfigured = snapshot.remotePushConfigured
-            status = pushConfigured ? "按最新采样更新 · 云端已连接" : "云端已连接 · 远程锁屏待配置"
-            onSnapshot?(snapshot, true)
-            log.record("hermes_snapshot", ["devices": snapshot.devices.count, "queriedAt": snapshot.queriedAt.timeIntervalSince1970], throttleKey: "hermes_snapshot", interval: 60)
-            await synchronize()
+            acceptAccount(account)
         } catch {
             guard generation == sessionGeneration else { return }
             let code = (error as? RequestFailure)?.status ?? 0
-            await verifyAccount(after: code, generation: generation, identityRequest: devices.isEmpty)
-            guard generation == sessionGeneration else { return }
-            status = code == 401 ? "云端账号未连接 · 当前使用蓝牙" : "Hermes 暂不可用 · 蓝牙备用"
-            onSnapshot?(nil, code == 403)
-            log.record("hermes_unavailable", ["status": code], throttleKey: "hermes_unavailable", interval: 60)
+            await verifyAccount(after: code, generation: generation, identityRequest: true)
         }
     }
     @MainActor func setPreferences(_ value: [HermesDevicePreference]) {
@@ -796,7 +768,7 @@ final class HermesClient: ObservableObject {
             var devices: [HermesDevicePreference]; var stop: Bool
             var watchPushToken: String?; var watchEnvironment: String?
         }
-        let enabled = LocalTemperatureCache.available && DataSourcePolicy.maintainsRemoteActivity(hasPushToken: push != nil, deviceCount: preferences.count)
+        let enabled = watchPush != nil && LocalTemperatureCache.available && DataSourcePolicy.maintainsRemoteActivity(hasPushToken: push != nil, deviceCount: preferences.count)
         do {
             let payload = try encode(Registration(installationID: installationID, token: push?.token,
                 expiresAt: push?.expires,
@@ -815,7 +787,6 @@ final class HermesClient: ObservableObject {
 
 struct HermesSettingsView: View {
     @ObservedObject var client: HermesClient
-    var refresh: () -> Void
     @State private var login = false
     var body: some View {
         Form {
@@ -823,20 +794,13 @@ struct HermesSettingsView: View {
                 if client.authenticated {
                     Label("已连接 Aivo", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                 } else {
-                    Text("本机设备可直接使用。连接账号后，设备会自动出现在同账号网页和其他手机。")
+                    Text("本机设备可直接使用。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Button(client.authenticated ? "管理账号" : "连接 Aivo 账号", action: { login = true })
             }
-            Section("同步") {
-                Button("刷新服务器数据", action: refresh)
-                DisclosureGroup("连接详情") {
-                    Text(client.status).font(.footnote).foregroundStyle(.secondary)
-                    if let account = client.userID { Text(account).font(.footnote).textSelection(.enabled) }
-                }
-            }
-        }.navigationTitle("账号与云端")
-            .sheet(isPresented: $login, onDismiss: refresh) {
+        }.navigationTitle("账号")
+            .sheet(isPresented: $login) {
                 NavigationStack {
                     HermesNativeSignInView(client: client)
                         .navigationTitle("Aivo 账号").navigationBarTitleDisplayMode(.inline)

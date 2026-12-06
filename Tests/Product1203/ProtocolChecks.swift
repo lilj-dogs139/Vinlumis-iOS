@@ -15,6 +15,69 @@ struct BLEProtocolTests {
         waiting[16] = 0
         precondition(Broadcast(waiting)!.drinkText == nil)
         precondition(status.uptimeText == "1天 00:00:01")
+        var targetFrame = packet
+        targetFrame[4] = 2
+        precondition(Broadcast(targetFrame) == nil)
+        targetFrame[7] = 38
+        targetFrame.replaceSubrange(17..<21, with: [0xb0, 0x36, 0, 0])
+        let broadcast = Broadcast(targetFrame)!
+        var lampFrame = targetFrame
+        lampFrame[4] = 3
+        precondition(Broadcast(lampFrame) == nil)
+        lampFrame[7] = 39
+        for (code, label) in [(0, "绿灯 · 脉冲"), (50, "黄绿灯 · 脉冲"), (100, "黄灯 · 脉冲"),
+                              (150, "橙灯 · 脉冲"), (200, "红灯 · 脉冲"), (201, "蓝灯 · 常亮"),
+                              (202, "蓝灯 · 呼吸"), (203, "灯灭"), (204, "红灯 · 开机"),
+                              (205, "绿灯 · 开机"), (206, "蓝灯 · 开机")] {
+            lampFrame[16] = UInt8(code)
+            let decoded = Broadcast(lampFrame)!
+            precondition(decoded.lamp?.label == label && decoded.carriesLamp && decoded.broadcastTarget == 14000)
+        }
+        precondition(ProbeLamp(150)?.rgb.green == 0.5 && ProbeLamp(50)?.rgb.red == 0.5)
+        lampFrame[16] = 255
+        precondition(Broadcast(lampFrame)?.lamp == nil && Broadcast(lampFrame)?.drink == 255)
+        lampFrame[7] = 40
+        for (code, label, state) in [(207, "黄灯 · 常亮", 0), (210, "蓝灯 · 常亮", 0),
+                                     (201, "蓝灯 · 常亮", 1), (208, "白灯 · 闪烁", 3),
+                                     (208, "白灯 · 闪烁", 2), (209, "黄灯 · 开机", 3),
+                                     (203, "灯灭", 3)] {
+            lampFrame[8] = 5 | UInt8(state << 6)
+            lampFrame[16] = UInt8(code)
+            let sample = Broadcast(lampFrame)!
+            let gatt = Broadcast.lampSnapshot(Data([5, 0, 0, 0, UInt8(code)]), palette: .steadyYellow)!
+            precondition(gatt.uptime == 5 && gatt.lamp == sample.lamp && sample.lamp?.label == label)
+            precondition(sample.drink == (state == 3 ? 255 : UInt8(state)) && sample.hasBonds)
+        }
+        precondition(ProbeLamp(208, palette: .steadyYellow)!.rgb == (1, 1, 1))
+        precondition(ProbeLamp(207, palette: .steadyYellow)!.rgb == (1, 1, 0))
+        precondition(ProbeLamp(210, palette: .steadyYellow)!.rgb == (0, 0, 1))
+        precondition(ProbeLamp(200, palette: .steadyYellow) == nil && ProbeLamp(208) == nil)
+        lampFrame[7] = 41
+        lampFrame[8] = 5
+        lampFrame.replaceSubrange(10..<14, with: [164, 0, 162, 0])
+        for code: UInt8 in [100, 201, 203, 208, 209, 210] {
+            lampFrame[16] = code
+            let report = Broadcast(lampFrame)!
+            let gatt = Broadcast.lampSnapshot(Data([5, 0, 0, 0, code]), palette: report.lampPalette)!
+            precondition(report.lamp?.code == code && report.lamp == gatt.lamp)
+            if code == 100 {
+                precondition(report.lamp?.label == "黄灯 · 脉冲" && report.lamp!.rgb == (1, 1, 0))
+                precondition(report.drink == 0 && !report.lamp!.conflicts(with: report))
+            }
+        }
+        precondition(ProbeLamp(207, palette: .pulsingYellow) == nil && ProbeLamp(100, palette: .steadyYellow) == nil)
+        let unavailable = Data([60,0,0,0,0,0,0,128])
+        precondition(Broadcast.targetSnapshot(in: unavailable, uptime: 60) != nil &&
+                     Broadcast.targetSnapshot(in: unavailable, uptime: 60)?.value == nil)
+        precondition(Broadcast.targetSnapshot(in: unavailable, uptime: 65) == nil &&
+                     Broadcast.targetSnapshot(in: Data(), uptime: 60) == nil)
+        precondition(broadcast.carriesTarget && broadcast.broadcastTarget == 14000 && broadcast.reset == 0 && broadcast.uptime == status.uptime)
+        targetFrame.replaceSubrange(17..<21, with: [0xff,0xff,0xff,0xff])
+        precondition(Broadcast(targetFrame)?.broadcastTarget == -1)
+        targetFrame.replaceSubrange(17..<21, with: [0,0,0,0x80])
+        precondition(Broadcast(targetFrame)?.broadcastTarget == nil)
+        targetFrame[4] = 1
+        precondition(Broadcast(targetFrame)?.carriesTarget == false && Broadcast(targetFrame)?.reset == 0x80000000)
         precondition(Broadcast(packet.dropLast()) == nil)
         for offset in [0, 2, 4] {
             var other = packet

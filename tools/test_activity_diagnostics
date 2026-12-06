@@ -6,7 +6,7 @@ swiftc -module-cache-path "$app_root/build/ModuleCache" \
   "$app_root/Sources/Shared/ActivityDiagnosticLog.swift" \
   "$app_root/Sources/Shared/GasTrend.swift" \
   "$app_root/Sources/Shared/SensorActivity.swift" \
-  "$app_root/Sources/Shared/FleetActivityDevice.swift" \
+  "$app_root/Sources/Shared/ProbeLamp.swift" "$app_root/Sources/Shared/FleetActivityDevice.swift" \
   "$app_root/Sources/Shared/DecantActivityDevice.swift" \
   "$app_root/Tests/ActivityDiagnostics/main.swift" -o "$app_root/build/tests/activity-diagnostics-tests"
 exec "$app_root/build/tests/activity-diagnostics-tests"
